@@ -88,8 +88,7 @@ export function buildCommands(): Command[] {
   if (torrents.category) add(t("View"), "cat-all", t("Show all categories"), () => void (torrents.category = null));
   for (const [key, label] of sorts) {
     add(t("View"), `sort-${key}`, t("Sort by: {label}", { label: td(label) }), () => {
-      torrents.sortKey = key;
-      torrents.sortDir = 1;
+      torrents.setSort(key, 1);
     });
   }
   return c;

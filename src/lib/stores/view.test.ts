@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import type { Torrent } from "../api/types";
-import { visibleTorrents } from "./view";
+import { formatSort, parseSort, visibleTorrents } from "./view";
 
 const t = (id: string, name: string, state: Torrent["state"], size = 100, eta: number | null = null): Torrent => ({
   id, name, state, error: null, total_bytes: size, progress_bytes: 0, uploaded_bytes: 0, down_bps: 0, up_bps: 0, peers_live: 0, eta_secs: eta, tracker: null, category: null, tags: [], queue_pos: null, note: null, added_at: null, finished_at: null, limit_down_kib: 0, limit_up_kib: 0, priority: "normal",
@@ -31,4 +31,10 @@ test("tag filter keeps only torrents carrying that tag, and combines with state"
   expect(visibleTorrents(tagged, "all", "", "name", 1, null, "linux").map((x) => x.id)).toEqual(["b", "a"]);
   expect(visibleTorrents(tagged, "seeding", "", "name", 1, null, "linux").map((x) => x.id)).toEqual(["a"]);
   expect(visibleTorrents(tagged, "all", "", "name", 1, null, null)).toHaveLength(3);
+});
+
+test("a remembered sort reads back, and anything unknown falls back to the default", () => {
+  expect(parseSort(formatSort({ key: "finished", dir: -1 }))).toEqual({ key: "finished", dir: -1 });
+  expect(parseSort("name:1")).toEqual({ key: "name", dir: 1 });
+  for (const bad of [null, "", "finished", "finished:2", "nope:1", ":1", "name:1:x", "constructor:1"]) expect(parseSort(bad)).toBeNull();
 });

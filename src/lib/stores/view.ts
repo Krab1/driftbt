@@ -1,7 +1,23 @@
 import type { Torrent } from "../api/types";
 
 export type Filter = "all" | "downloading" | "seeding" | "paused" | "error";
-export type SortKey = "queue" | "name" | "progress" | "size" | "speed" | "eta" | "added" | "finished" | "uploaded" | "ratio" | "peers" | "category" | "tracker" | "tags";
+export const SORT_KEYS = ["queue", "name", "progress", "size", "speed", "eta", "added", "finished", "uploaded", "ratio", "peers", "category", "tracker", "tags"] as const;
+export type SortKey = (typeof SORT_KEYS)[number];
+
+export interface Sort {
+  key: SortKey;
+  dir: 1 | -1;
+}
+
+/** Reads a remembered sort ("finished:-1"); anything unknown or damaged gives null, so the default applies. */
+export function parseSort(raw: string | null): Sort | null {
+  const parts = (raw ?? "").split(":");
+  const [key, dir] = parts;
+  if (parts.length !== 2 || !(SORT_KEYS as readonly string[]).includes(key) || (dir !== "1" && dir !== "-1")) return null;
+  return { key: key as SortKey, dir: dir === "1" ? 1 : -1 };
+}
+
+export const formatSort = (s: Sort): string => `${s.key}:${s.dir}`;
 
 export const matches: Record<Filter, (t: Torrent) => boolean> = {
   all: () => true,

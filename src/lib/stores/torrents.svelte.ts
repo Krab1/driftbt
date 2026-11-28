@@ -1,5 +1,20 @@
 import { api, type Torrent } from "../api";
-import { matches, visibleTorrents, type Filter, type SortKey } from "./view";
+import { formatSort, matches, parseSort, visibleTorrents, type Filter, type SortKey } from "./view";
+
+/** The list's sort order is remembered in the window's own storage, like the visible columns. */
+const SORT_MEMORY = "drift.sort";
+/** A saved value this version doesn't understand (a renamed column, a damaged entry) is dropped: the default applies. */
+function rememberedSort() {
+  try {
+    const raw = localStorage.getItem(SORT_MEMORY);
+    const sort = parseSort(raw);
+    if (raw !== null && !sort) localStorage.removeItem(SORT_MEMORY);
+    return sort;
+  } catch {
+    return null;
+  }
+}
+const startSort = rememberedSort() ?? { key: "name" as SortKey, dir: 1 as const };
 
 export type { Filter, SortKey };
 
@@ -11,8 +26,8 @@ class TorrentStore {
   category = $state<string | null>(null);
   /** null = all tags */
   tag = $state<string | null>(null);
-  sortKey = $state<SortKey>("name");
-  sortDir = $state<1 | -1>(1);
+  sortKey = $state<SortKey>(startSort.key);
+  sortDir = $state<1 | -1>(startSort.dir);
   selectedId = $state<string | null>(null);
   /** Total speeds, one sample per snapshot, newest last (about two minutes). */
   history = $state.raw<{ d: number; u: number }[]>([]);
@@ -44,11 +59,19 @@ class TorrentStore {
   });
   selected = $derived(this.all.find((t) => t.id === this.selectedId) ?? null);
 
+  /** Clicking a column: sorts by it, or reverses the order when it already is the sort. */
   sortBy(key: SortKey) {
-    if (this.sortKey === key) this.sortDir = this.sortDir === 1 ? -1 : 1;
-    else {
-      this.sortKey = key;
-      this.sortDir = 1;
+    this.setSort(key, this.sortKey === key ? (this.sortDir === 1 ? -1 : 1) : 1);
+  }
+
+  /** The one way the sort changes, so it is remembered for the next start. */
+  setSort(key: SortKey, dir: 1 | -1) {
+    this.sortKey = key;
+    this.sortDir = dir;
+    try {
+      localStorage.setItem(SORT_MEMORY, formatSort({ key, dir }));
+    } catch {
+      /* storage unavailable: just don't remember */
     }
   }
 
