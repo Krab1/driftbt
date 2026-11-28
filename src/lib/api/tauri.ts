@@ -4,7 +4,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open } from "@tauri-apps/plugin-dialog";
 import { t } from "../i18n.svelte";
-import type { Api, ApiError, Completed, GuardStatus, OpenPayload, Torrent, TorrentDetails } from "./types";
+import type { Api, ApiError, Completed, GuardStatus, OpenPayload, Torrent, TorrentDetails, WhenDoneStatus } from "./types";
 
 /** Backend errors arrive already serialized as {code, message}; anything else is a bug worth a generic message. */
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
@@ -42,6 +42,11 @@ export const tauriApi: Api = {
   setGoal: (id, goal) => call("set_torrent_goal", { id, goal }),
   setTorrentLimits: (id, downKib, upKib) => call("set_torrent_limits", { id, downKib, upKib }),
   setPriority: (id, priority) => call("set_torrent_priority", { id, priority }),
+  whenDoneStatus: () => call("when_done_status"),
+  setWhenDone: (action) => call("set_when_done", { action }),
+  whenDoneNow: () => call("when_done_now"),
+  onWhenDone: on<WhenDoneStatus>("when_done"),
+  onWhenDoneFailed: on<string>("when_done_failed"),
   moveInQueue: (id, to) => call("move_in_queue", { id, to }),
   pause: (id) => call("pause_torrent", { id }),
   resume: (id) => call("resume_torrent", { id }),

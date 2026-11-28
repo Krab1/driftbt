@@ -651,6 +651,16 @@ impl Manager {
         self.engine.details(id).await
     }
 
+    /// Work that must finish before Drift may close or the PC shut down, besides downloads: the VPN guard holding
+    /// torrents paused (they resume when the connection is back) and moves to the "move when finished" folder.
+    pub fn holds_off_finish(&self) -> bool {
+        if self.guard_tripped() {
+            return true;
+        }
+        let st = self.state.lock().unwrap();
+        !st.pending_moves.is_empty() || st.move_notes.values().any(|n| n.starts_with("Moving"))
+    }
+
     pub fn has_pending_moves(&self) -> bool {
         !self.state.lock().unwrap().pending_moves.is_empty()
     }

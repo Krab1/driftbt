@@ -4,6 +4,7 @@ mod caption;
 mod commands;
 mod updates;
 mod platform;
+mod when_done;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -278,6 +279,8 @@ fn main() {
                 rqbit,
             });
 
+            app.manage(when_done::WhenDoneState::default());
+
             // Snapshot loop: 1 s while the window is visible, 5 s otherwise. Also detects completions.
             {
                 let handle = app.handle().clone();
@@ -313,6 +316,7 @@ fn main() {
                         if window_active(&handle, &state.visible) {
                             let _ = handle.emit("snapshot", &list);
                         }
+                        when_done::observe(&handle, &list, state.manager.holds_off_finish());
                         prev = list;
                     },
                 ));
@@ -390,6 +394,9 @@ fn main() {
             commands::set_torrent_goal,
             commands::set_torrent_limits,
             commands::set_torrent_priority,
+            when_done::when_done_status,
+            when_done::set_when_done,
+            when_done::when_done_now,
             commands::move_in_queue,
             commands::watch_details,
             commands::set_visible,

@@ -7,6 +7,9 @@
   import CustomRateDialog from "./CustomRateDialog.svelte";
   import LimitMenu from "./LimitMenu.svelte";
   import Sparkline from "./Sparkline.svelte";
+  import WhenDoneCountdown from "./WhenDoneCountdown.svelte";
+  import WhenDoneMenu from "./WhenDoneMenu.svelte";
+  import { api, type WhenDone, type WhenDoneStatus } from "../api";
 
   const queued = $derived(torrents.all.filter((t) => t.state === "queued").length);
   const s = $derived(ui.settings);
@@ -33,6 +36,39 @@
     anchor = e.currentTarget as HTMLButtonElement;
     open = open === dir ? null : dir;
   }
+
+  // When downloads finish: close Drift or shut the PC down. null where it isn't available (the remote web UI).
+  let whenDone = $state<WhenDoneStatus | null>(null);
+  let wdOpen = $state(false);
+  let wdButton = $state<HTMLButtonElement>();
+  $effect(() => {
+    let off: (() => void) | undefined;
+    let gone = false;
+    api.whenDoneStatus().then((s) => !gone && (whenDone = s)).catch(() => {});
+    api.onWhenDone((s) => (whenDone = s)).then((u) => (gone ? u() : (off = u)));
+    let offFail: (() => void) | undefined;
+    api.onWhenDoneFailed((detail) => ui.fail({ code: "backend", message: t("Windows didn't start the shutdown, so Drift stays open."), detail })).then((u) => (gone ? u() : (offFail = u)));
+    return () => {
+      gone = true;
+      off?.();
+      offFail?.();
+    };
+  });
+  async function setWhenDone(a: WhenDone) {
+    try {
+      whenDone = await api.setWhenDone(a);
+    } catch (e) {
+      ui.fail(e);
+    }
+  }
+  async function whenDoneNow() {
+    try {
+      await api.whenDoneNow();
+    } catch (e) {
+      ui.fail(e);
+    }
+  }
+  const wdLabel = $derived(whenDone?.action === "quit" ? t("Then close") : whenDone?.action === "shutdown" ? t("Then shut down") : "");
 </script>
 
 <footer>
@@ -46,6 +82,22 @@
   {#if open && anchor}<LimitMenu dir={open} {anchor} onset={setLimit} oncustom={() => (custom = open)} onclose={() => (open = null)} />{/if}
   {#if custom}<CustomRateDialog dir={custom} current={inForce(custom)} onset={(k) => setLimit(custom!, k)} onclose={() => (custom = null)} />{/if}
   <button class="lim" onclick={() => (ui.ratioOpen = true)}>{t("Ratios")}</button>
+  {#if whenDone}
+    <button
+      class="lim"
+      class:on={whenDone.action !== "nothing"}
+      bind:this={wdButton}
+      aria-haspopup="menu"
+      aria-expanded={wdOpen}
+      aria-label={t("When downloads finish")}
+      title={wdLabel ? t("When downloads finish: {what}. Click to change.", { what: whenDone.action === "quit" ? t("Close Drift") : t("Shut down the PC") }) : t("When downloads finish: do nothing. Click to close Drift or shut down the PC.")}
+      onclick={() => (wdOpen = !wdOpen)}
+    >
+      <Icon name="power" size={13} />{#if wdLabel}{wdLabel}{/if}
+    </button>
+    {#if wdOpen && wdButton}<WhenDoneMenu now={whenDone.action} anchor={wdButton} onset={setWhenDone} onclose={() => (wdOpen = false)} />{/if}
+    {#if whenDone.pending}<WhenDoneCountdown action={whenDone.pending.action} atMs={whenDone.pending.at_ms} oncancel={() => setWhenDone("nothing")} onnow={whenDoneNow} />{/if}
+  {/if}
   <span class="end num">{tn("{n} torrent", "{n} torrents", torrents.counts.all)} · {t("{n} active", { n: torrents.counts.downloading - queued })}{#if queued}{" · "}{t("{n} queued", { n: queued })}{/if}</span>
 </footer>
 

@@ -30,5 +30,6 @@ pub mod simulator;
 pub mod stream;
 pub mod ticker;
 pub mod watch;
+pub mod when_done;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

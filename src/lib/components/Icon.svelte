@@ -19,6 +19,7 @@
     upload: "M12 16V4M7 9l5-5 5 5M4 20h16",
     tag: "M3 12V4h8l9 9-8 8zM7.5 8.5h.01",
     file: "M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5",
+    power: "M12 3v9M6.3 6.3a8 8 0 1 0 11.4 0",
   } as const;
 
   let { name, size = 16 }: { name: keyof typeof paths; size?: number } = $props();

@@ -18,6 +18,7 @@ Scope control: anything not here needs approval. "Engine" = comes from librqbit;
 | Session persistence across restarts and crashes | Engine | |
 | Detail panel: files, peers, trackers, overview | Ours | Live, selected torrent only |
 | Completion notification + "open folder" | Ours | Native toast |
+| When downloads finish: close Drift or shut down the PC | Ours | Status bar power button; this session only; 60 s countdown to cancel. Desktop only. D-80 |
 | Light/dark theme following system | Ours | Manual override |
 | Tray icon, close-to-tray, start minimised | Ours | Optional autostart |
 

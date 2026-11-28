@@ -13,6 +13,7 @@ import type {
   Torrent,
   TorrentState,
   TorrentStats,
+  WhenDoneStatus,
 } from "./types";
 
 const NAMES = [
@@ -135,6 +136,9 @@ export function createMockApi(count = 40): Api {
   let watchedPart: import("./types").DetailPart = "summary";
   const snapSubs = new Set<(l: Torrent[]) => void>();
   const detailSubs = new Set<(d: TorrentDetails) => void>();
+  const whenDoneSubs = new Set<(s: WhenDoneStatus) => void>();
+  let whenDone: WhenDoneStatus = { action: "nothing", pending: null };
+  let whenDoneTimer: ReturnType<typeof setTimeout> | undefined;
   const doneSubs = new Set<(c: Completed) => void>();
   const openSubs = new Set<(p: OpenPayload) => void>();
   const guardSubs = new Set<(s: import("./types").GuardStatus) => void>();
@@ -354,6 +358,24 @@ export function createMockApi(count = 40): Api {
       find(id);
       torrents = torrents.map((t) => (t.id === id ? { ...t, limit_down_kib: downKib, limit_up_kib: upKib } : t));
     },
+    whenDoneStatus: async () => whenDone,
+    // The mock "finishes" its downloads 5 s after a choice, so the countdown can be seen.
+    setWhenDone: async (action) => {
+      clearTimeout(whenDoneTimer);
+      whenDone = { action, pending: null };
+      if (action !== "nothing") whenDoneTimer = setTimeout(() => {
+        whenDone = { action: "nothing", pending: { action, at_ms: Date.now() + 60_000 } };
+        whenDoneSubs.forEach((cb) => cb(whenDone));
+      }, 5000);
+      whenDoneSubs.forEach((cb) => cb(whenDone));
+      return whenDone;
+    },
+    whenDoneNow: async () => {
+      whenDone = { action: "nothing", pending: null };
+      whenDoneSubs.forEach((cb) => cb(whenDone));
+    },
+    onWhenDone: sub(whenDoneSubs),
+    onWhenDoneFailed: async () => () => {},
     setPriority: async (id, priority) => {
       find(id);
       torrents = torrents.map((t) => (t.id === id ? { ...t, priority } : t));

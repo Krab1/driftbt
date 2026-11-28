@@ -40,6 +40,14 @@ export interface Torrent extends TorrentStats {
 
 export type Priority = "low" | "normal" | "high";
 
+/** What happens once every download has finished (this session only). */
+export type WhenDone = "nothing" | "quit" | "shutdown";
+export interface WhenDoneStatus {
+  action: WhenDone;
+  /** The downloads are done: the action runs at `at_ms` (Unix ms) unless cancelled. */
+  pending: { action: WhenDone; at_ms: number } | null;
+}
+
 /** Stop seeding at this share ratio or after this many minutes, whichever comes first. */
 export interface Goal {
   ratio: number | null;
@@ -399,6 +407,15 @@ export interface Api {
   /** KiB/s per direction, 0 = no limit of its own. The torrent restarts briefly to take a change. */
   setTorrentLimits(id: string, downKib: number, upKib: number): Promise<void>;
   setPriority(id: string, priority: Priority): Promise<void>;
+  /** null where Drift can't close itself or the PC (the remote web UI). */
+  whenDoneStatus(): Promise<WhenDoneStatus | null>;
+  /** Also cancels a countdown that is running. */
+  setWhenDone(action: WhenDone): Promise<WhenDoneStatus>;
+  /** Skips the rest of the countdown. */
+  whenDoneNow(): Promise<void>;
+  onWhenDone(cb: (s: WhenDoneStatus) => void): Promise<() => void>;
+  /** Windows refused to shut down; Drift stays open. */
+  onWhenDoneFailed(cb: (detail: string) => void): Promise<() => void>;
   moveInQueue(id: string, to: QueueMove): Promise<void>;
   /** `deleteUnchecked` also deletes what was downloaded of the files that are no longer chosen. */
   setFiles(id: string, selected: number[], deleteUnchecked?: boolean): Promise<void>;
