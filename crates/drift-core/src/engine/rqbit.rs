@@ -2819,4 +2819,67 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// "Pause all" right after a start, while the restored torrents are still being checked (most of them waiting their
+    /// turn), keeps every one of them paused: they used to finish the check and start seeding anyway. Pausing them once
+    /// they run does not check anything again either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pausing_torrents_while_they_are_checked_keeps_them_paused() {
+        let root = scratch("pause-while-checking");
+        let (dl, state) = (root.join("dl"), root.join("state"));
+        std::fs::create_dir_all(&dl).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let cfg = || RqbitConfig { persistence_dir: Some(state.clone()), ..engine_cfg(&dl, None) };
+        let first = RqbitEngine::new(cfg()).await.unwrap();
+        let mut ids = Vec::new();
+        for i in 0..8u32 {
+            // Complete data already on disk, so each torrent seeds straight away.
+            let file = dl.join(format!("f{i}.bin"));
+            std::fs::write(&file, payload().into_iter().map(|b| b ^ i as u8).collect::<Vec<u8>>()).unwrap();
+            let bytes = create_torrent(&file, CreateTorrentOptions::default(), &BlockingSpawner::new(1)).await.unwrap().as_bytes().unwrap();
+            let opts = AddTorrentOptions { overwrite: true, output_folder: Some(dl.to_string_lossy().into_owned()), ..Default::default() };
+            let r = first.session().add_torrent(AddTorrent::from_bytes(bytes), Some(opts)).await.unwrap();
+            let (AddTorrentResponse::Added(_, h) | AddTorrentResponse::AlreadyManaged(_, h)) = r else { panic!("not added") };
+            ids.push(id_of(&h));
+        }
+        async fn all_in(e: &RqbitEngine, ids: &[TorrentId], want: TorrentState) -> bool {
+            e.list().await.unwrap().iter().filter(|t| ids.contains(&t.id)).all(|t| t.state == want)
+        }
+        async fn watch(e: &RqbitEngine, ids: &[TorrentId]) {
+            let until = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < until {
+                let wrong: Vec<_> = e.list().await.unwrap().into_iter().filter(|t| ids.contains(&t.id) && t.state != TorrentState::Paused).map(|t| (t.id.0[..6].to_string(), t.state)).collect();
+                assert!(wrong.is_empty(), "paused torrents are not paused: {wrong:?}");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !all_in(&first, &ids, TorrentState::Seeding).await {
+            assert!(Instant::now() < deadline, "the torrents never started seeding");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        first.shutdown().await;
+        drop(first);
+
+        let second = RqbitEngine::new(cfg()).await.unwrap();
+        for id in &ids {
+            second.pause(id).await.unwrap();
+        }
+        watch(&second, &ids).await;
+
+        for id in &ids {
+            second.resume(id).await.unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !all_in(&second, &ids, TorrentState::Seeding).await {
+            assert!(Instant::now() < deadline, "the torrents never started seeding after resume");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for id in &ids {
+            second.pause(id).await.unwrap();
+        }
+        watch(&second, &ids).await;
+        second.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -392,6 +392,9 @@ impl ManagedTorrent {
 
                                     g.state = ManagedTorrentState::Paused(paused);
                                     t.state_change_notify.notify_waiters();
+                                    // DRIFT PATCH: a pause that came during the check (fastresume validation never
+                                    // looks at the pause request) wins over how the torrent was started.
+                                    let start_paused = g.paused;
                                     _start(&t, peer_rx, start_paused, session, Some(g), token)
                                 }
                                 Err(err) => {

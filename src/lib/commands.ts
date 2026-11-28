@@ -39,7 +39,8 @@ async function act(fn: () => Promise<unknown>) {
   }
 }
 
-const RUNNING = ["downloading", "seeding", "queued"];
+// Checking counts: a torrent left out while its files are checked starts as soon as the check ends.
+const RUNNING = ["downloading", "seeding", "queued", "checking"];
 export const canPauseAll = () => torrents.all.some((t) => RUNNING.includes(t.state));
 export const canResumeAll = () => torrents.all.some((t) => t.state === "paused");
 export const pauseAll = () => act(() => api.pauseMany(torrents.all.filter((t) => RUNNING.includes(t.state)).map((t) => t.id)));
