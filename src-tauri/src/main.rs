@@ -429,10 +429,11 @@ fn main() {
         if let RunEvent::Exit = event {
             // Simulators get a polite shutdown; whatever doesn't answer is killed with the process.
             let plugins = handle.state::<AppState>().svc.plugins.clone();
-            let _ = tauri::async_runtime::block_on(tokio::time::timeout(std::time::Duration::from_secs(2), plugins.stop_unwanted_simulators(&[])));
+            // `timeout()` creates its timer when called, so it must run inside the async block, i.e. inside the runtime.
+            let _ = tauri::async_runtime::block_on(async { tokio::time::timeout(std::time::Duration::from_secs(2), plugins.stop_unwanted_simulators(&[])).await });
             if let Some(rq) = handle.state::<AppState>().rqbit.clone() {
                 // A stuck engine stop must not leave a hidden Drift running: give it a few seconds, then leave anyway.
-                let _ = tauri::async_runtime::block_on(tokio::time::timeout(std::time::Duration::from_secs(4), rq.shutdown()));
+                let _ = tauri::async_runtime::block_on(async { tokio::time::timeout(std::time::Duration::from_secs(4), rq.shutdown()).await });
             }
             // Open connections or helper threads can keep the process alive after the window is gone.
             std::process::exit(0);
