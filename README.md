@@ -1,49 +1,101 @@
-# Drift
+<h1 align="center">Drift</h1>
 
-A fast, light BitTorrent client for Windows. Built with Rust and Svelte on [Tauri](https://tauri.app), using the [librqbit](https://github.com/ikatson/rqbit) engine.
+<p align="center">
+  <b>A fast, light BitTorrent client for Windows.</b><br>
+  Rust and Svelte on <a href="https://tauri.app">Tauri</a>, powered by the <a href="https://github.com/ikatson/rqbit">librqbit</a> engine.
+</p>
 
-Drift tries to be the client you leave running and forget about: it starts in about 0.3 seconds, sits near 0.2 % CPU when idle, ships as a ~7 MB installer, and keeps the things people actually need (queue, speed limits, categories, seeding goals, search, play-while-downloading) one click away. No ads, no telemetry, no bundled VPN or indexer.
+<p align="center">
+  <a href="https://github.com/Krab1/driftbt/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Krab1/driftbt?label=download"></a>
+  <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4">
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/Krab1/driftbt"></a>
+</p>
 
-> **Status:** early (0.1.x), Windows 10/11 x64 first. It is used daily by its author, but expect rough edges and file an issue when you find one.
+<p align="center">
+  <img src="docs/screenshots/main.png" alt="Drift main window: torrent list with progress bars, the filter rail on the left, and the details panel below" width="900">
+</p>
+
+Drift is the client you leave running and forget about. It opens in about 0.3 seconds, idles near 0.2 % CPU, and installs from a ~7 MB file. The things people actually use (queue, speed limits, categories, seeding goals, search, play-while-downloading) are one click away. **No ads, no telemetry, no bundled VPN or indexer.**
+
+> **Status:** early (0.1.x), Windows 10/11 x64. Used daily by its author; expect rough edges, and please [open an issue](https://github.com/Krab1/driftbt/issues) when you find one.
+
+**Contents:** [Install](#install) · [Highlights](#highlights) · [Screenshots](#screenshots) · [All features](#all-features) · [What it does not do](#what-it-does-not-do) · [Build from source](#build-from-source) · [Performance](#performance)
 
 ## Install
 
-1. Download the latest `Drift_<version>_x64-setup.exe` from [Releases](https://github.com/Krab1/driftbt/releases/latest) and run it.
-2. Open it, paste a magnet link or drop a `.torrent` file anywhere in the window.
+1. Download `Drift_<version>_x64-setup.exe` from the [latest release](https://github.com/Krab1/driftbt/releases/latest) and run it.
+2. Paste a magnet link, or drop a `.torrent` file anywhere in the window.
 
-Updates are checked once a day (or from **Settings → General → Check now**). A banner appears and nothing is installed until you click **Install and restart**. Updates are signed; Drift refuses anything that doesn't match its built-in key.
+Drift checks for updates once a day (or **Settings → General → Check now**). A banner appears, and nothing is installed until you click **Install and restart**. Updates are signed, and Drift refuses anything that doesn't match its built-in key.
 
 Drift needs the Microsoft WebView2 runtime, which is already part of Windows 11 and current Windows 10.
 
-## What it does
+## Highlights
+
+| | |
+|---|---|
+| **Light** | ~0.3 s to open, ~0.2 % CPU idle, ~7 MB installer, smooth with thousands of torrents. |
+| **Play while downloading** | Start a video in your own player before it has finished downloading. |
+| **Bandwidth priority** | Mark torrents High, Normal or Low, and they share your speed limit 4 : 2 : 1. A torrent that can't use its share leaves it to the others. |
+| **When downloads finish** | Close Drift or shut down the PC once everything is done, with a minute to cancel. |
+| **Search** | Search the sources you turn on (your own Prowlarr or Jackett indexers, the Internet Archive), merged and ranked by seeders. |
+| **Honest** | True upload and download numbers only, plain-language errors, nothing installed without asking. |
+| **Your language** | English, Russian, German and Spanish. |
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/peers.png" alt="Peers tab: addresses with country flags, client names, connection type and transfer totals"><br><b>Peers</b>, with country flags and per-peer totals</td>
+    <td width="50%"><img src="docs/screenshots/files.png" alt="Files tab: a folder tree with checkboxes and progress per file"><br><b>Files</b>: pick what to download, before or after adding</td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/context-menu.png" alt="Right-click menu with queue moves, category, priority, tags, speed limit and seeding goal"><br><b>Right-click</b> a torrent for queue, category, priority, limits and goals</td>
+    <td><img src="docs/screenshots/settings.png" alt="Settings dialog, General tab"><br><b>Settings</b>, one tab per topic</td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/speed-limit.png" alt="Download limit menu opened from the status bar"><br><b>Speed limits</b> straight from the status bar</td>
+    <td><img src="docs/screenshots/when-done.png" alt="When downloads finish menu: do nothing, close Drift, shut down the PC"><br><b>When downloads finish</b>: close Drift or shut down</td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="docs/screenshots/light.png" alt="Drift in the light theme"><br><b>Light theme</b>: follows Windows, or pick one</td>
+  </tr>
+</table>
+
+<sub>Screenshots use Drift's built-in demo data: Linux ISOs, and peer addresses from the range reserved for documentation.</sub>
+
+## All features
 
 **Everyday**
-- Add by magnet, `.torrent` file, or URL; paste anywhere, drag and drop, or associate `magnet:` and `.torrent` with Drift.
-- Choose which files of a torrent to download, before or after adding. Files you skip are never downloaded and take almost no disk space.
-- Torrent list that stays smooth with thousands of entries; filters, search box, categories and tags, sortable columns, keyboard navigation, and a command palette (`Ctrl+K`).
-- Detail panel with files, peers, trackers and a live speed graph.
+- Add by magnet, `.torrent` file or URL: paste anywhere, drag and drop, or make Drift the handler for `magnet:` links and `.torrent` files.
+- Choose which files to download, before or after adding. Skipped files are never downloaded and take almost no disk space.
+- A torrent list that stays smooth with thousands of entries: filters, a search box, categories and tags, sortable columns, keyboard navigation, and a command palette (`Ctrl+K`).
+- A detail panel with overview, files, peers (with country flags) and trackers, plus a live speed graph.
 - Tray icon, close to tray, optional start with Windows, completion notifications, and plain-language error messages.
 - Light and dark themes, plus colour-only theme packs.
+- The interface in English, Russian, German and Spanish.
 
 **Control**
-- Global speed limits with separate download and upload settings, and a weekly schedule.
-- A speed limit for a single torrent (right-click → *Speed limit…*). The overall limit always wins if it is lower.
-- Download queue with a maximum number of active downloads and drag-to-reorder priority.
-- Seeding goals (stop at a ratio or after some time), a minimum seed time, and per-tracker ratio totals.
-- Save folder per category, move finished downloads to another folder (also to another drive), watch folder for `.torrent` files, and `.m3u8` playlists for multi-file torrents.
+- Overall download and upload limits, set from the status bar, with a weekly schedule.
+- A speed limit for one torrent (right-click → *Speed limit…*). The overall limit still applies when it is lower.
+- **Bandwidth priority** (right-click → *Priority*): with an overall limit on, running torrents share it by priority. On real torrents it measured about 77 % / 23 % for High against Low.
+- A download queue with a maximum number of active downloads, reordered by drag and drop or from the right-click menu.
+- Seeding goals (stop at a ratio or after a time), a minimum seed time, and per-tracker ratio totals.
+- **When downloads finish** (power button in the status bar): close Drift or shut down the PC once every download is done. It lasts for this session only, and you get a 60-second countdown to cancel.
+- A save folder per category, moving finished downloads to another folder or drive, a watch folder for `.torrent` files, and `.m3u8` playlists for multi-file torrents.
 
 **Network**
-- SOCKS5 proxy, fixed or random port, UPnP toggle, DHT toggle.
-- IP filter (blocklists such as eMule `ipfilter.dat` or PeerGuardian text; zip/gz accepted), refreshed on a schedule. Off until you turn it on.
-- VPN guard: pauses everything if your chosen network adapter goes away.
+- SOCKS5 proxy, fixed or random port, UPnP and DHT switches.
+- IP filter: blocklists such as eMule `ipfilter.dat` or PeerGuardian text (zip and gz accepted), refreshed on a schedule. Off until you turn it on.
+- VPN guard: pauses everything if your chosen network adapter disappears.
 
 **Find and watch**
 - **Play while downloading:** start a video in your player before it finishes.
 - **Search** across the sources you turn on (your own Torznab indexers such as Prowlarr or Jackett, and the Internet Archive), merged and ranked by seeders.
 
 **Extend**
-- **Plugins** are separate programs that talk to Drift over a small JSON protocol. They can add search sources or act when a torrent finishes (move it, show a notice). They run in their own process, so a bad plugin cannot take the app down. See [docs/PLUGINS.md](docs/PLUGINS.md).
-- **Headless mode** (`drift-server`) runs the same engine without a window, with a web UI and an HTTP API. See [docs/HEADLESS.md](docs/HEADLESS.md).
+- **Plugins** are separate programs that talk to Drift over a small JSON protocol. They can add search sources or act when a torrent finishes (move it, show a notice). Each runs in its own process, so a bad plugin can't take the app down. See [docs/PLUGINS.md](docs/PLUGINS.md).
+- **Headless mode** (`drift-server`) runs the same engine without a window, with a web UI and an HTTP API, for a NAS or an always-on PC. See [docs/HEADLESS.md](docs/HEADLESS.md).
 
 ## What it does not do
 
