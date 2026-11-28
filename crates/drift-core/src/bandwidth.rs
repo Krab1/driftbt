@@ -50,12 +50,14 @@ pub fn plan(cap: Option<u32>, flows: &[Flow], prev: &HashMap<TorrentId, Share>) 
         return HashMap::new();
     }
 
-    // What each torrent can use. One at (or near) its last cap is limited by it and wants more: unbounded. So is a new
-    // one, and one whose cap was just raised (its speed hasn't caught up yet).
+    // What each torrent can use. One at (or near) its last cap is held back by it ("pinned") and wants more: unbounded.
+    // So is a new one, and one whose cap was just raised because it was pinned (its speed hasn't caught up yet).
+    let pinned: Vec<bool> = flows.iter().map(|f| prev.get(&f.id).is_none_or(|p| f.speed * 10 >= u64::from(p.cap) * 9)).collect();
     let demand: Vec<u64> = flows
         .iter()
-        .map(|f| {
-            let saturated = prev.get(&f.id).is_none_or(|p| p.settling > 0 || f.speed * 10 >= u64::from(p.cap) * 9);
+        .zip(&pinned)
+        .map(|(f, &pinned)| {
+            let saturated = pinned || prev.get(&f.id).is_some_and(|p| p.settling > 0);
             let want = if saturated { u64::MAX } else { f.speed + f.speed / 4 + HEADROOM };
             f.ceiling.map_or(want, |c| want.min(u64::from(c)))
         })
@@ -88,7 +90,8 @@ pub fn plan(cap: Option<u32>, flows: &[Flow], prev: &HashMap<TorrentId, Share>) 
     flows
         .iter()
         .zip(caps)
-        .map(|(f, c)| {
+        .zip(pinned)
+        .map(|((f, c), pinned)| {
             let c = c.max(FLOOR).min(u64::from(u32::MAX)) as u32;
             let last = prev.get(&f.id);
             let c = match last {
@@ -97,9 +100,12 @@ pub fn plan(cap: Option<u32>, flows: &[Flow], prev: &HashMap<TorrentId, Share>) 
             };
             // Last, so neither the floor nor a kept value ever goes over the user's own limit.
             let c = f.ceiling.map_or(c, |own| c.min(own));
+            // Only a raise it was waiting for starts the settling rounds. A cap that grows with the speed of a torrent
+            // that wasn't held back must not: it would then claim its whole share and cut the others back.
             let settling = match last {
-                Some(p) if c <= p.cap => p.settling.saturating_sub(1),
-                _ => SETTLE_ROUNDS,
+                Some(p) if c > p.cap && pinned => SETTLE_ROUNDS,
+                Some(p) => p.settling.saturating_sub(1),
+                None => SETTLE_ROUNDS,
             };
             (f.id.clone(), Share { cap: c, settling })
         })
@@ -200,5 +206,19 @@ mod tests {
         // Next round its measured speed still lags well below the new cap: it keeps it rather than dropping to speed + headroom.
         flows[1].speed = 250 * 1024;
         assert_eq!(get(&plan(Some(1000 * KIB), &flows, &raised), 2), low);
+    }
+
+    #[test]
+    fn a_torrent_that_is_not_held_back_does_not_take_its_whole_share_when_it_speeds_up() {
+        // Overall limit above what the line gives (measured on real torrents): High does 34 MiB/s under a 38 MiB/s
+        // cap, Low is pinned at its 62. High speeding up raises its cap with its speed, nothing more.
+        const MIB: u32 = 1024 * KIB;
+        let prev = HashMap::from([(TorrentId("1".into()), settled(38 * MIB)), (TorrentId("2".into()), settled(62 * MIB))]);
+        let flows = [flow(1, Priority::High, 34 * u64::from(MIB)), flow(2, Priority::Low, 60 * u64::from(MIB))];
+        let first = plan(Some(100 * MIB), &flows, &prev);
+        assert!(get(&first, 1) > 38 * MIB, "High's cap follows its speed up");
+        // Same speeds next round: High still isn't held back, so Low keeps the rest instead of dropping to its 20%.
+        let second = plan(Some(100 * MIB), &flows, &first);
+        assert!(get(&second, 2) > 50 * MIB, "Low keeps what High doesn't use, got {}", get(&second, 2) / MIB);
     }
 }
