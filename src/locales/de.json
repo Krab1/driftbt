@@ -608,5 +608,8 @@
   "Close now": "Jetzt schließen",
   "Do nothing": "Nichts tun",
   "For this session only. Paused torrents are not waited for. You get a minute to cancel.": "Nur für diese Sitzung. Auf pausierte Torrents wird nicht gewartet. Zum Abbrechen bleibt eine Minute.",
-  "Nothing is waiting to run.": "Es wartet nichts auf die Ausführung."
+  "Nothing is waiting to run.": "Es wartet nichts auf die Ausführung.",
+  "Width of {column}": "Breite von {column}",
+  "Drag to change the width. Double-click to reset it.": "Ziehen, um die Breite zu ändern. Doppelklick setzt sie zurück.",
+  "Click to sort. Drag sideways to move the column (or Alt+←/→).": "Klicken zum Sortieren. Zur Seite ziehen, um die Spalte zu verschieben (oder Alt+←/→)."
 }

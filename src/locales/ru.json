@@ -622,5 +622,8 @@
   "Close now": "Закрыть сейчас",
   "Do nothing": "Ничего не делать",
   "For this session only. Paused torrents are not waited for. You get a minute to cancel.": "Только до перезапуска. Приостановленные торренты не ожидаются. На отмену есть минута.",
-  "Nothing is waiting to run.": "Ничего не ожидает запуска."
+  "Nothing is waiting to run.": "Ничего не ожидает запуска.",
+  "Width of {column}": "Ширина столбца {column}",
+  "Drag to change the width. Double-click to reset it.": "Перетащите, чтобы изменить ширину. Двойной щелчок сбрасывает её.",
+  "Click to sort. Drag sideways to move the column (or Alt+←/→).": "Щёлкните, чтобы отсортировать. Перетащите в сторону, чтобы переместить столбец (или Alt+←/→)."
 }
