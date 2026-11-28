@@ -29,6 +29,9 @@ use tauri_plugin_notification::NotificationExt;
 
 use platform::{autostart, OpenPayload};
 
+/// Closing never takes longer than this: the plugins (2 s) and the engine (4 s) get their time, then the process ends.
+const EXIT_WATCHDOG: Duration = Duration::from_secs(8);
+
 /// The words only the system shows (the tray menu and the "download complete" notice). The window sends them in the chosen language.
 pub struct NativeText {
     show: MenuItem<tauri::Wry>,
@@ -435,6 +438,14 @@ fn main() {
 
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
+            // Whatever happens below, the process ends. The tidy-up waits on the async runtime, and its time limits are
+            // runtime timers: on a user's PC the runtime stopped running timers (all 16 workers parked, none on the
+            // I/O driver), so the 2 s and 4 s limits never ended and Drift hung, frozen, while closing. A plain OS
+            // thread doesn't depend on the runtime.
+            std::thread::spawn(|| {
+                std::thread::sleep(EXIT_WATCHDOG);
+                std::process::exit(0);
+            });
             // Simulators get a polite shutdown; whatever doesn't answer is killed with the process.
             let plugins = handle.state::<AppState>().svc.plugins.clone();
             // `timeout()` creates its timer when called, so it must run inside the async block, i.e. inside the runtime.
