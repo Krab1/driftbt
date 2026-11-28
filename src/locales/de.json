@@ -582,5 +582,13 @@
   "The VPN adapter name isn't valid.": "Der Name des VPN-Adapters ist ungültig.",
   "A search source needs a plain id, a name and an http(s) address.": "Eine Suchquelle braucht eine einfache ID, einen Namen und eine http(s)-Adresse.",
   "The plugin list isn't valid.": "Die Plugin-Liste ist ungültig.",
-  "That colour theme isn't valid.": "Dieses Farbdesign ist ungültig."
+  "That colour theme isn't valid.": "Dieses Farbdesign ist ungültig.",
+  "High": "Hoch",
+  "Normal": "Normal",
+  "Low": "Niedrig",
+  "A bigger share of the overall speed limit when torrents compete for it. Has no effect while no overall limit is on.": "Ein größerer Anteil am Gesamt-Tempolimit, wenn Torrents darum konkurrieren. Wirkt nicht, solange kein Gesamtlimit aktiv ist.",
+  "Priority": "Priorität",
+  "Priority: a bigger or smaller share of the overall speed limit.": "Priorität: ein größerer oder kleinerer Anteil am Gesamt-Tempolimit.",
+  "High priority": "Hohe Priorität",
+  "Low priority": "Niedrige Priorität"
 }

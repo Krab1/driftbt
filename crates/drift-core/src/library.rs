@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::jsonfile;
-use crate::model::TorrentId;
+use crate::model::{Priority, TorrentId};
 use crate::rules::Goal;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -32,6 +32,8 @@ pub struct TorrentMeta {
     /// This torrent's own speed limits in KiB/s; 0 = none.
     pub limit_down_kib: u32,
     pub limit_up_kib: u32,
+    /// Its share of the overall speed limit when torrents compete for it.
+    pub priority: Priority,
     /// Bytes the torrent had on disk the last time it was running. A restart that finds much less holds it back.
     pub progress_seen: u64,
     /// The data went missing from disk while Drift was closed: the torrent is held paused until you choose.

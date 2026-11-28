@@ -91,6 +91,7 @@ pub struct TorrentView {
     /// This torrent's own speed limits in KiB/s; 0 = none. The overall limit still applies on top.
     pub limit_down_kib: u32,
     pub limit_up_kib: u32,
+    pub priority: Priority,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -187,6 +188,16 @@ pub struct NetworkConfig {
 pub struct NetworkStatus {
     /// The port the engine is actually listening on, if it is listening.
     pub listen_port: Option<u16>,
+}
+
+/// How big a share of the overall speed limit a torrent gets when torrents compete for it (see `bandwidth`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Priority {
+    Low,
+    #[default]
+    Normal,
+    High,
 }
 
 /// Bytes per second; `None` means unlimited.

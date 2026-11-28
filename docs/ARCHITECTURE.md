@@ -19,6 +19,7 @@ Fast, light, native-feeling. Reuse a mature engine; spend our effort on UX, queu
 │    core/          domain logic, NO I/O libs, NO librqbit        │
 │      queue.rs       max-active scheduling, priorities           │
 │      rules.rs       seed ratio/time goals, move-on-complete     │
+│      bandwidth.rs   priority: split the overall limit by weight │
 │      model.rs       Torrent, Snapshot, AddRequest, Limits…      │
 │    engine/                                                      │
 │      mod.rs         trait TorrentEngine  (contract, owned by core)
@@ -103,6 +104,7 @@ pub trait TorrentEngine: Send + Sync {
     async fn set_files(&self, id: TorrentId, selected: Vec<FileIdx>) -> Result<()>;
     async fn set_limits(&self, l: Limits) -> Result<()>;            // down/up bytes/s, 0 = unlimited
     async fn set_torrent_limits(&self, id: &TorrentId, l: Limits) -> Result<()>; // one torrent; the overall limit still applies, the slower wins
+    async fn set_live_limits(&self, id: &TorrentId, l: Limits) -> Result<()>;    // running torrent only, no restart; back to set_torrent_limits' cap when it restarts (bandwidth priority)
     async fn set_network(&self, n: NetworkConfig) -> Result<()>;    // port, bind iface, proxy, DHT on/off
     async fn set_ip_filter(&self, f: Arc<IpFilter>) -> Result<()>;  // swap the active filter atomically; engine rejects blocked addrs in both directions
     async fn stream_url(&self, id: TorrentId, file: FileIdx) -> Result<Option<Url>>;

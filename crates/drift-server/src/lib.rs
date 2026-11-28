@@ -15,7 +15,7 @@ use axum::{Json, Router};
 use drift_core::errors::ApiError;
 use drift_core::guard::Adapter;
 use drift_core::manager::{GuardStatus, LimitsStatus};
-use drift_core::model::{DetailPart, NetworkStatus, TorrentDetails, TorrentId, TorrentPreview, TorrentView};
+use drift_core::model::{DetailPart, NetworkStatus, Priority, TorrentDetails, TorrentId, TorrentPreview, TorrentView};
 use drift_core::netctl::FilterStatus;
 use drift_core::queue::Move;
 use drift_core::rules::Goal;
@@ -114,6 +114,7 @@ pub fn router(shared: S) -> Router {
         .route("/torrents/{id}/tags", put(set_tags))
         .route("/torrents/{id}/goal", put(set_goal))
         .route("/torrents/{id}/limits", put(set_torrent_limits))
+        .route("/torrents/{id}/priority", put(set_priority))
         .route("/torrents/{id}/move", put(move_in_queue))
         .route("/torrents/{id}/files", put(set_files))
         .route("/torrents/{id}/details", get(details))
@@ -262,6 +263,16 @@ struct TorrentLimitsBody {
 async fn set_torrent_limits(State(s): State<S>, Path(id): Path<String>, Json(b): Json<TorrentLimitsBody>) -> Res<()> {
     s.svc.manager.set_torrent_limits(&TorrentId(id), b.down_kib, b.up_kib).await?;
     Ok(Json(()))
+}
+
+#[derive(Deserialize)]
+struct PriorityBody {
+    priority: Priority,
+}
+
+async fn set_priority(State(s): State<S>, Path(id): Path<String>, Json(b): Json<PriorityBody>) -> Json<()> {
+    s.svc.manager.set_priority(&TorrentId(id), b.priority);
+    Json(())
 }
 
 #[derive(Deserialize)]

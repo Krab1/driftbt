@@ -63,6 +63,7 @@ function demo(n: number): Torrent[] {
       category: i % 5 === 0 ? "Linux" : i % 7 === 0 ? "Docs" : null,
       limit_down_kib: 0,
       limit_up_kib: 0,
+      priority: "normal",
       tags: [],
       queue_pos: null,
       error_detail: state === "error" ? "write failed: There is not enough space on the disk. (os error 112)" : null,
@@ -288,7 +289,7 @@ export function createMockApi(count = 40): Api {
       if (input.kind === "url") {
         const id = [...input.value].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7).toString(16).padStart(8, "0").repeat(5);
         if (!torrents.some((t) => t.id === id)) {
-          torrents = [{ id, name: input.value.split("/").pop() ?? id, state: "checking", error: null, total_bytes: 0, progress_bytes: 0, uploaded_bytes: 0, down_bps: 0, up_bps: 0, peers_live: 0, eta_secs: null, tracker: null, category, tags: [], queue_pos: null, note: null, added_at: null, finished_at: null, limit_down_kib: 0, limit_up_kib: 0 }, ...torrents];
+          torrents = [{ id, name: input.value.split("/").pop() ?? id, state: "checking", error: null, total_bytes: 0, progress_bytes: 0, uploaded_bytes: 0, down_bps: 0, up_bps: 0, peers_live: 0, eta_secs: null, tracker: null, category, tags: [], queue_pos: null, note: null, added_at: null, finished_at: null, limit_down_kib: 0, limit_up_kib: 0, priority: "normal" }, ...torrents];
         }
         return id;
       }
@@ -298,7 +299,7 @@ export function createMockApi(count = 40): Api {
         const id = m[1].toLowerCase();
         if (!torrents.some((t) => t.id === id)) {
           torrents = [
-            { id, name: id, state: "checking", error: null, total_bytes: 0, progress_bytes: 0, uploaded_bytes: 0, down_bps: 0, up_bps: 0, peers_live: 0, eta_secs: null, tracker: null, category, tags: [], queue_pos: null, note: null, added_at: null, finished_at: null, limit_down_kib: 0, limit_up_kib: 0 },
+            { id, name: id, state: "checking", error: null, total_bytes: 0, progress_bytes: 0, uploaded_bytes: 0, down_bps: 0, up_bps: 0, peers_live: 0, eta_secs: null, tracker: null, category, tags: [], queue_pos: null, note: null, added_at: null, finished_at: null, limit_down_kib: 0, limit_up_kib: 0, priority: "normal" },
             ...torrents,
           ];
           if (input.only_files) selection.set(id, new Set(input.only_files));
@@ -352,6 +353,10 @@ export function createMockApi(count = 40): Api {
     setTorrentLimits: async (id, downKib, upKib) => {
       find(id);
       torrents = torrents.map((t) => (t.id === id ? { ...t, limit_down_kib: downKib, limit_up_kib: upKib } : t));
+    },
+    setPriority: async (id, priority) => {
+      find(id);
+      torrents = torrents.map((t) => (t.id === id ? { ...t, priority } : t));
     },
     moveInQueue: async (id, to) => {
       find(id);

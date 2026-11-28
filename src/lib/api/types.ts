@@ -34,7 +34,11 @@ export interface Torrent extends TorrentStats {
   /** This torrent's own limits in KiB/s; 0 = none. The overall limit still applies on top. */
   limit_down_kib: number;
   limit_up_kib: number;
+  /** Its share of the overall speed limit when torrents compete for it. */
+  priority: Priority;
 }
+
+export type Priority = "low" | "normal" | "high";
 
 /** Stop seeding at this share ratio or after this many minutes, whichever comes first. */
 export interface Goal {
@@ -394,6 +398,7 @@ export interface Api {
   setGoal(id: string, goal: Goal | null): Promise<void>;
   /** KiB/s per direction, 0 = no limit of its own. The torrent restarts briefly to take a change. */
   setTorrentLimits(id: string, downKib: number, upKib: number): Promise<void>;
+  setPriority(id: string, priority: Priority): Promise<void>;
   moveInQueue(id: string, to: QueueMove): Promise<void>;
   /** `deleteUnchecked` also deletes what was downloaded of the files that are no longer chosen. */
   setFiles(id: string, selected: number[], deleteUnchecked?: boolean): Promise<void>;

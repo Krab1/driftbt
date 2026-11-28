@@ -1533,6 +1533,20 @@ impl TorrentEngine for RqbitEngine {
         self.add_saved(saved, None).await
     }
 
+    async fn set_live_limits(&self, id: &TorrentId, limits: Limits) -> Result<()> {
+        let Some(live) = self.handle(id)?.live() else { return Ok(()) };
+        let l = live.ratelimits();
+        let (down, up) = (limits.down_bps.and_then(NonZeroU32::new), limits.up_bps.and_then(NonZeroU32::new));
+        // A new limiter starts with a full bucket, so only swap it when the cap really changes.
+        if l.get_download_bps() != down {
+            l.set_download_bps(down);
+        }
+        if l.get_upload_bps() != up {
+            l.set_upload_bps(up);
+        }
+        Ok(())
+    }
+
     async fn set_limits(&self, limits: Limits) -> Result<()> {
         *self.limits.lock().unwrap() = limits;
         Self::apply_limits(&self.session(), limits);
@@ -2202,7 +2216,7 @@ mod tests {
 
     /// Downloads a 768 KiB torrent from a seeder over loopback with the given overall and per-torrent limits (bytes
     /// per second) and says how long the transfer took.
-    async fn timed_download(name: &str, overall: Option<u32>, own: Option<u32>) -> Duration {
+    async fn timed_download(name: &str, overall: Option<u32>, own: Option<u32>, live: Option<Limits>) -> Duration {
         let root = scratch(name);
         let (seed_dir, dl) = (root.join("seed"), root.join("dl"));
         std::fs::create_dir_all(&seed_dir).unwrap();
@@ -2232,6 +2246,15 @@ mod tests {
             .unwrap();
         let started = Instant::now();
         engine.resume(&id).await.unwrap();
+        if let Some(live) = live {
+            // Only a running torrent takes a live cap: wait until it has started and has some of the data.
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while engine.handle(&id).unwrap().live().is_none_or(|_| stats_of(&engine.handle(&id).unwrap()).progress_bytes == 0) {
+                assert!(Instant::now() < deadline, "{name} never started downloading");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            engine.set_live_limits(&id, live).await.unwrap();
+        }
         assert_eq!(state_after(&engine, &id, 90).await.0, TorrentState::Seeding, "{name} never finished");
         let took = started.elapsed();
         let _ = std::fs::remove_dir_all(&root);
@@ -2239,16 +2262,21 @@ mod tests {
     }
 
     /// A torrent's own limit slows that torrent, and the overall limit wins when it is the lower one: 20 MB/s for the
-    /// torrent under a 128 KB/s overall limit still goes at 128 KB/s.
+    /// torrent under a 128 KB/s overall limit still goes at 128 KB/s. A cap changed on a running torrent (bandwidth
+    /// priority) takes effect at once, without the restart `set_torrent_limits` needs: a torrent started at 32 KB/s
+    /// (about 24 s for 768 KiB) and lifted while running is quick. One test, run one after another: these loopback
+    /// downloads interfere when run in parallel.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_torrent_limit_slows_it_and_the_overall_limit_still_wins_when_lower() {
-        let free = timed_download("lim-free", None, None).await;
-        let own = timed_download("lim-own", None, Some(128 * 1024)).await;
-        let overall_wins = timed_download("lim-overall", Some(128 * 1024), Some(20 * 1024 * 1024)).await;
-        println!("unlimited {free:?}, own 128 KB/s {own:?}, overall 128 KB/s with own 20 MB/s {overall_wins:?}");
+        let free = timed_download("lim-free", None, None, None).await;
+        let own = timed_download("lim-own", None, Some(128 * 1024), None).await;
+        let overall_wins = timed_download("lim-overall", Some(128 * 1024), Some(20 * 1024 * 1024), None).await;
+        let lifted = timed_download("lim-live", None, Some(32 * 1024), Some(Limits::default())).await;
+        println!("unlimited {free:?}, own 128 KB/s {own:?}, overall 128 KB/s with own 20 MB/s {overall_wins:?}, 32 KB/s lifted live {lifted:?}");
         assert!(free < Duration::from_secs(3), "unlimited should be quick, took {free:?}");
         assert!(own >= Duration::from_millis(3500), "128 KB/s on the torrent should take about 5 s for 768 KiB, took {own:?}");
         assert!(overall_wins >= Duration::from_millis(3500), "the overall 128 KB/s must hold even though the torrent allows 20 MB/s, took {overall_wins:?}");
+        assert!(lifted < Duration::from_secs(8), "the cap lifted while running should finish well before the 24 s of 32 KB/s, took {lifted:?}");
     }
 
     /// Unticking a file that already has data, and choosing to delete it: the file is gone from disk, the neighbours that

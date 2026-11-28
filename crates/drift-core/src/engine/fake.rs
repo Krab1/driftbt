@@ -24,6 +24,7 @@ struct Inner {
     network: NetworkConfig,
     rechecks: Vec<TorrentId>,
     torrent_limits: BTreeMap<TorrentId, Limits>,
+    live_limits: BTreeMap<TorrentId, Limits>,
 }
 
 struct Entry {
@@ -57,6 +58,11 @@ impl FakeEngine {
     /// Test helper: the limits last set for a torrent.
     pub fn torrent_limits(&self, id: &TorrentId) -> Limits {
         self.inner.lock().unwrap().torrent_limits.get(id).copied().unwrap_or_default()
+    }
+
+    /// Test helper: the running cap last set for a torrent with `set_live_limits`.
+    pub fn live_limits(&self, id: &TorrentId) -> Limits {
+        self.inner.lock().unwrap().live_limits.get(id).copied().unwrap_or_default()
     }
 
     /// Test helper: the torrents `recheck` was called for, in order.
@@ -343,6 +349,15 @@ impl TorrentEngine for FakeEngine {
             return Err(EngineError::NotFound);
         }
         g.torrent_limits.insert(id.clone(), limits);
+        Ok(())
+    }
+
+    async fn set_live_limits(&self, id: &TorrentId, limits: Limits) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        if !g.torrents.contains_key(id) {
+            return Err(EngineError::NotFound);
+        }
+        g.live_limits.insert(id.clone(), limits);
         Ok(())
     }
 

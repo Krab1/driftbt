@@ -26,6 +26,7 @@ Scope control: anything not here needs approval. "Engine" = comes from librqbit;
 |---|---|---|
 | **Play while downloading** (stream to default player) | Engine (HTTP stream) + Ours | Sequential piece priority; button on video files. Differentiator. Optional: Settings → General → "Show Play and playlist options" (on by default) hides Play, the file-list Play buttons and playlists. |
 | Download queue (max active, drag to reorder, priority) | Ours | librqbit has no queue; implemented in `core::queue` |
+| Bandwidth priority (High / Normal / Low) | Ours + engine patch | Splits the overall speed limit by weight between running torrents; unused share goes to the others. `core::bandwidth`, D-79 |
 | Seeding goals: stop at ratio or time | Ours | `core::rules` |
 | Categories and tags, with default save path per category | Ours | Sidebar group, drag torrent to category |
 | Move on complete | Ours | Per category |

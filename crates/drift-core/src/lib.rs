@@ -1,6 +1,7 @@
 //! Engine-agnostic domain logic for Drift. No UI, no Tauri, no HTTP server.
 
 pub mod background;
+pub mod bandwidth;
 pub mod engine;
 pub mod fsmove;
 pub mod errors;

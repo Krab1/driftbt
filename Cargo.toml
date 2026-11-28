@@ -13,3 +13,7 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# librqbit 9.0.1 plus one accessor, see vendor/README.md.
+[patch.crates-io]
+librqbit = { path = "vendor/librqbit" }

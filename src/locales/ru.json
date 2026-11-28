@@ -596,5 +596,13 @@
   "The VPN adapter name isn't valid.": "Название адаптера VPN недопустимо.",
   "A search source needs a plain id, a name and an http(s) address.": "Источнику поиска нужны простой id, название и http(s)-адрес.",
   "The plugin list isn't valid.": "Список плагинов недопустим.",
-  "That colour theme isn't valid.": "Эта цветовая тема недопустима."
+  "That colour theme isn't valid.": "Эта цветовая тема недопустима.",
+  "High": "Высокий",
+  "Normal": "Обычный",
+  "Low": "Низкий",
+  "A bigger share of the overall speed limit when torrents compete for it. Has no effect while no overall limit is on.": "Большая доля общего ограничения скорости, когда торренты делят его. Не действует, пока общее ограничение выключено.",
+  "Priority": "Приоритет",
+  "Priority: a bigger or smaller share of the overall speed limit.": "Приоритет: большая или меньшая доля общего ограничения скорости.",
+  "High priority": "Высокий приоритет",
+  "Low priority": "Низкий приоритет"
 }

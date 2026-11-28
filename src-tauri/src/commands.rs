@@ -9,7 +9,7 @@ use drift_core::manager::{GuardStatus, LimitsStatus};
 use drift_core::netctl::FilterStatus;
 use drift_core::playlist;
 use drift_core::service::AddInput;
-use drift_core::model::{DetailPart, TorrentDetails, TorrentId, TorrentPreview, TorrentView};
+use drift_core::model::{DetailPart, Priority, TorrentDetails, TorrentId, TorrentPreview, TorrentView};
 use drift_core::queue::Move;
 use drift_core::rules::Goal;
 use drift_core::search::SearchReport;
@@ -92,6 +92,12 @@ pub fn set_torrent_goal(state: State<'_, AppState>, id: TorrentId, goal: Option<
 #[tauri::command]
 pub async fn set_torrent_limits(state: State<'_, AppState>, id: TorrentId, down_kib: u32, up_kib: u32) -> ApiResult<()> {
     Ok(state.manager.set_torrent_limits(&id, down_kib, up_kib).await?)
+}
+
+/// Its share of the overall speed limit when torrents compete for it.
+#[tauri::command]
+pub fn set_torrent_priority(state: State<'_, AppState>, id: TorrentId, priority: Priority) {
+    state.manager.set_priority(&id, priority);
 }
 
 #[tauri::command]

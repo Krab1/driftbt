@@ -1,6 +1,6 @@
 <script lang="ts">
   import { N_, t as tr, td } from "../i18n.svelte";
-  import { api, type QueueMove, type SimulatorState } from "../api";
+  import { api, type Priority, type QueueMove, type SimulatorState } from "../api";
   import { torrents } from "../stores/torrents.svelte";
   import { ui, errorText } from "../stores/ui.svelte";
   import Icon from "./Icon.svelte";
@@ -17,6 +17,12 @@
     { to: "bottom", label: N_("Move to bottom of queue") },
   ];
 
+  const priorities: { value: Priority; label: string }[] = [
+    { value: "high", label: N_("High") },
+    { value: "normal", label: N_("Normal") },
+    { value: "low", label: N_("Low") },
+  ];
+
   // Simulator plugins answer on their own time, so their section appears when they have; the rest of the menu never waits.
   let sims = $state<SimulatorState[]>([]);
   if (t && t.state !== "error") api.simulatorStates().then((s) => { sims = s; ui.applySimulated(s); }).catch(() => {});
@@ -30,7 +36,8 @@
     if (!el) return;
     sims.length; // the menu grows when the simulator section arrives
     const r = el.getBoundingClientRect();
-    pos = { x: Math.min(menu.x, innerWidth - r.width - 8), y: Math.min(menu.y, innerHeight - r.height - 8) };
+    // A menu taller than the window starts at its top and scrolls (max-height below).
+    pos = { x: Math.min(menu.x, innerWidth - r.width - 8), y: Math.max(8, Math.min(menu.y, innerHeight - r.height - 8)) };
     if (!el.contains(document.activeElement)) el.querySelector<HTMLButtonElement>("button")?.focus();
   });
 
@@ -123,6 +130,17 @@
     if (!t) return;
     try {
       await api.moveInQueue(t.id, to);
+      await torrents.refresh();
+    } catch (e) {
+      ui.fail(e);
+    }
+  }
+
+  async function setPriority(p: Priority) {
+    close();
+    if (!t) return;
+    try {
+      await api.setPriority(t.id, p);
       await torrents.refresh();
     } catch (e) {
       ui.fail(e);
@@ -235,6 +253,15 @@
       {/each}
     </div>
   {/if}
+  {#if t}
+    <hr />
+    <div class="lbl" id="cm-prio" title={tr("A bigger share of the overall speed limit when torrents compete for it. Has no effect while no overall limit is on.")}>{tr("Priority")}</div>
+    <div role="group" aria-labelledby="cm-prio">
+      {#each priorities as p (p.value)}
+        <button role="menuitemradio" aria-checked={t.priority === p.value} onclick={() => setPriority(p.value)}><span class="tick">{t.priority === p.value ? "✓" : ""}</span>{td(p.label)}</button>
+      {/each}
+    </div>
+  {/if}
   {#if sims.length}
     <hr />
     <div class="lbl" id="cm-sim">{tr("Simulator plugins")}</div>
@@ -263,6 +290,8 @@
     position: fixed;
     z-index: 50;
     min-width: 160px;
+    max-height: calc(100vh - 16px);
+    overflow-y: auto;
     padding: 4px;
     border: 1px solid var(--border-strong);
     border-radius: var(--radius-lg);

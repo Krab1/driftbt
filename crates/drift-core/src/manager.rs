@@ -10,7 +10,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::engine::{EngineError, Result, TorrentEngine};
 use crate::guard::{self, Adapter, Guard, Verdict};
 use crate::library::{Library, MetaStore, PendingAdd, TorrentMeta};
-use crate::model::{AddRequest, AddSource, Limits, TorrentId, TorrentState, TorrentStats, TorrentView};
+use crate::bandwidth;
+use crate::model::{AddRequest, AddSource, Limits, Priority, TorrentId, TorrentState, TorrentStats, TorrentView};
 use crate::queue::{self, Move};
 use crate::rules::{self, Goal};
 use crate::settings::Settings;
@@ -78,6 +79,8 @@ struct State {
     adding: HashMap<TorrentId, Adding>,
     /// Torrents whose data was compared with the last run (once, after the engine's own check of the files).
     audited: HashSet<TorrentId>,
+    /// Caps the bandwidth planner gave each running torrent last round (bytes/s), download and upload.
+    shares: (HashMap<TorrentId, bandwidth::Share>, HashMap<TorrentId, bandwidth::Share>),
 }
 
 /// A torrent that is being added in the background, waiting for its details.
@@ -222,7 +225,7 @@ impl Manager {
 
     pub fn with_clock(engine: Arc<dyn TorrentEngine>, store: Arc<dyn MetaStore>, settings: SharedSettings, clock: Clock) -> Self {
         let lib = store.load();
-        let state = State { lib, applied_limits: None, queued: HashSet::new(), last_tick: None, last_save: Instant::now(), dirty: false, was_incomplete: HashSet::new(), pending_moves: Vec::new(), move_notes: Default::default(), finished: Vec::new(), adding: HashMap::new(), audited: HashSet::new() };
+        let state = State { lib, applied_limits: None, queued: HashSet::new(), last_tick: None, last_save: Instant::now(), dirty: false, was_incomplete: HashSet::new(), pending_moves: Vec::new(), move_notes: Default::default(), finished: Vec::new(), adding: HashMap::new(), audited: HashSet::new(), shares: Default::default() };
         Self { engine, store, settings, clock, guard: Mutex::new(Guard::default()), state: Mutex::new(state) }
     }
 
@@ -881,6 +884,7 @@ impl Manager {
                 finished_at: None,
                 limit_down_kib: 0,
                 limit_up_kib: 0,
+                priority: meta.map(|m| m.priority).unwrap_or_default(),
             }
         }).collect();
 
@@ -919,11 +923,53 @@ impl Manager {
                     finished_at: meta.and_then(|m| m.finished_at),
                     limit_down_kib: meta.map_or(0, |m| m.limit_down_kib),
                     limit_up_kib: meta.map_or(0, |m| m.limit_up_kib),
+                    priority: meta.map(|m| m.priority).unwrap_or_default(),
                     stats,
                 }
             })
             .chain(waiting)
             .collect()
+    }
+
+    /// Its share of the overall speed limit when torrents compete for it; takes effect on the next tick.
+    pub fn set_priority(&self, id: &TorrentId, priority: Priority) {
+        self.with_meta(id, |m| m.priority = priority);
+    }
+
+    /// Splits the overall limits between running torrents by priority (see `bandwidth`) and sets each running torrent's
+    /// cap without restarting it. A torrent the planner leaves out gets its own limit back (or none).
+    async fn share_bandwidth(&self, list: &[TorrentStats]) {
+        let wanted: Vec<(TorrentId, Limits)> = {
+            let mut st = self.state.lock().unwrap();
+            let global = st.applied_limits.unwrap_or_default();
+            let flow = |t: &TorrentStats, speed: u64, own_kib: fn(&TorrentMeta) -> u32| {
+                let m = st.lib.get(&t.id);
+                bandwidth::Flow {
+                    id: t.id.clone(),
+                    priority: m.map(|m| m.priority).unwrap_or_default(),
+                    speed,
+                    ceiling: m.map(own_kib).filter(|&k| k > 0).map(|k| k.min(MAX_LIMIT_KIB) * 1024),
+                }
+            };
+            let running = |t: &&TorrentStats| matches!(t.state, TorrentState::Downloading | TorrentState::Seeding);
+            let down: Vec<_> = list.iter().filter(running).filter(|t| t.state == TorrentState::Downloading && !st.queued.contains(&t.id)).map(|t| flow(t, t.down_bps, |m| m.limit_down_kib)).collect();
+            let up: Vec<_> = list.iter().filter(running).map(|t| flow(t, t.up_bps, |m| m.limit_up_kib)).collect();
+            let shares = (bandwidth::plan(global.down_bps, &down, &st.shares.0), bandwidth::plan(global.up_bps, &up, &st.shares.1));
+            let wanted = list
+                .iter()
+                .filter(running)
+                .map(|t| {
+                    let own = st.lib.get(&t.id).map_or_else(Limits::default, |m| kib_limits(m.limit_down_kib, m.limit_up_kib));
+                    (t.id.clone(), Limits { down_bps: shares.0.get(&t.id).map(|s| s.cap).or(own.down_bps), up_bps: shares.1.get(&t.id).map(|s| s.cap).or(own.up_bps) })
+                })
+                .collect();
+            st.shares = shares;
+            wanted
+        };
+        // A no-op for torrents whose running cap is already this; a failure is retried next tick.
+        for (id, limits) in wanted {
+            let _ = self.engine.set_live_limits(&id, limits).await;
+        }
     }
 
     /// One scheduling round: track seeding time, stop torrents whose goal is reached, fill free download
@@ -1033,6 +1079,7 @@ impl Manager {
         for (id, limits) in limited {
             let _ = self.engine.set_torrent_limits(&id, limits).await;
         }
+        self.share_bandwidth(&list).await;
 
         for id in goal_stopped.iter().chain(plan.pause.iter()) {
             let _ = self.engine.pause(id).await;
@@ -1291,6 +1338,36 @@ mod tests {
         assert_eq!(engine.rechecked(), [id(1)]);
         assert_eq!(m.snapshot().await.unwrap()[0].category.as_deref(), Some("Linux"));
         assert!(matches!(m.recheck(&id(9)).await, Err(EngineError::NotFound)));
+    }
+
+    #[tokio::test]
+    async fn priority_splits_the_overall_limit_and_falls_back_to_the_torrents_own_limit() {
+        let (engine, m, settings) = setup(0);
+        m.add(mag(1), None, vec![]).await.unwrap();
+        m.add(mag(2), None, vec![]).await.unwrap();
+        m.set_torrent_limits(&id(2), 0, 50).await.unwrap();
+        {
+            let mut s = settings.lock().unwrap();
+            s.limits_enabled = true;
+            s.down_limit_kib = 1000;
+        }
+
+        // All Normal: the overall limit alone shares it; each torrent keeps just its own limit.
+        m.tick().await.unwrap();
+        assert_eq!(engine.live_limits(&id(1)), Limits::default());
+        assert_eq!(engine.live_limits(&id(2)), Limits { down_bps: None, up_bps: Some(50 * 1024) });
+
+        m.set_priority(&id(1), Priority::High);
+        m.set_priority(&id(2), Priority::Low);
+        let v = m.tick().await.unwrap();
+        assert_eq!((v[0].priority, v[1].priority), (Priority::High, Priority::Low));
+        assert_eq!(engine.live_limits(&id(1)).down_bps, Some(800 * 1024));
+        assert_eq!(engine.live_limits(&id(2)), Limits { down_bps: Some(200 * 1024), up_bps: Some(50 * 1024) }, "own upload limit still holds");
+
+        // Without an overall limit there is nothing to share.
+        settings.lock().unwrap().down_limit_kib = 0;
+        m.tick().await.unwrap();
+        assert_eq!(engine.live_limits(&id(1)), Limits::default());
     }
 
     #[tokio::test]

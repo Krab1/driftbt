@@ -67,6 +67,10 @@ pub trait TorrentEngine: Send + Sync {
     /// same values again does nothing; a change restarts the torrent briefly, and the engine forgets them if it
     /// rebuilds its session (callers set them again).
     async fn set_torrent_limits(&self, id: &TorrentId, limits: Limits) -> Result<()>;
+    /// Changes a running torrent's own cap at once, without restarting it (bandwidth priority). Lasts until the
+    /// torrent stops or restarts, when it falls back to what `set_torrent_limits` set; a torrent that isn't running
+    /// is left alone. Setting the cap it already has does nothing.
+    async fn set_live_limits(&self, id: &TorrentId, limits: Limits) -> Result<()>;
     /// Applies networking settings. Anything that changed restarts the engine's session, which briefly
     /// interrupts transfers; unchanged settings are a no-op.
     async fn set_network(&self, cfg: NetworkConfig) -> Result<()>;
