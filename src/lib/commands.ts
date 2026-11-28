@@ -39,6 +39,12 @@ async function act(fn: () => Promise<unknown>) {
   }
 }
 
+const RUNNING = ["downloading", "seeding", "queued"];
+export const canPauseAll = () => torrents.all.some((t) => RUNNING.includes(t.state));
+export const canResumeAll = () => torrents.all.some((t) => t.state === "paused");
+export const pauseAll = () => act(() => api.pauseMany(torrents.all.filter((t) => RUNNING.includes(t.state)).map((t) => t.id)));
+export const resumeAll = () => act(() => api.resumeMany(torrents.all.filter((t) => t.state === "paused").map((t) => t.id)));
+
 export function buildCommands(): Command[] {
   const c: Command[] = [];
   const add = (group: string, id: string, title: string, run: Command["run"], shortcut?: string) => c.push({ id, title, group, run, shortcut });
@@ -67,12 +73,8 @@ export function buildCommands(): Command[] {
   add(g, "find-online", t("Find torrents online…"), () => void (ui.searchOpen = true), "Ctrl+Shift+F");
   add(g, "ratio", t("Show ratios per tracker"), () => void (ui.ratioOpen = true));
   add(g, "details", ui.detailOpen ? t("Hide details panel") : t("Show details panel"), () => ui.setDetailOpen(!ui.detailOpen));
-  add(g, "pause-all", t("Pause all torrents"), () =>
-    act(() => api.pauseMany(torrents.all.filter((t) => t.state === "downloading" || t.state === "seeding" || t.state === "queued").map((t) => t.id))),
-  );
-  add(g, "resume-all", t("Resume all torrents"), () =>
-    act(() => api.resumeMany(torrents.all.filter((t) => t.state === "paused").map((t) => t.id))),
-  );
+  add(g, "pause-all", t("Pause all torrents"), pauseAll);
+  add(g, "resume-all", t("Resume all torrents"), resumeAll);
   const s = ui.settings;
   if (s) {
     add(g, "limit", s.limits_enabled ? t("Turn speed limit off") : t("Turn speed limit on"), () => ui.saveSettings({ limits_enabled: !s.limits_enabled }));

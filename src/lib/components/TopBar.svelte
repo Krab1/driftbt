@@ -3,6 +3,7 @@
   import { torrents } from "../stores/torrents.svelte";
   import { ui } from "../stores/ui.svelte";
   import { api } from "../api";
+  import { canPauseAll, canResumeAll, pauseAll, resumeAll } from "../commands";
   import Icon from "./Icon.svelte";
   import WindowControls from "./WindowControls.svelte";
 
@@ -28,6 +29,8 @@
       onkeydown={(e) => e.key === "Escape" && ((torrents.query = ""), e.currentTarget.blur())}
     />
   </label>
+  <button class="btn ghost icon bulk" aria-label={t("Resume all torrents")} title={t("Resume all torrents")} disabled={!canResumeAll()} onclick={resumeAll}><Icon name="play" size={18} /></button>
+  <button class="btn ghost icon bulk" aria-label={t("Pause all torrents")} title={t("Pause all torrents")} disabled={!canPauseAll()} onclick={pauseAll}><Icon name="pause" size={18} /></button>
   <button class="btn" onclick={() => (ui.searchOpen = true)} title={t("Search for torrents (Ctrl+Shift+F)")}><Icon name="search" />{t("Find online")}</button>
   <button class="btn primary" onclick={() => ui.openAdd()}><Icon name="plus" />{t("Add torrent")}</button>
   {#if api.chrome}<WindowControls />{/if}
@@ -46,6 +49,17 @@
     width: 32px;
     height: 32px;
     color: var(--text-secondary);
+  }
+  .bulk {
+    width: 32px;
+    height: 32px;
+    color: var(--text-secondary);
+  }
+  .bulk:hover:not(:disabled) {
+    color: var(--text-primary);
+  }
+  .bulk:disabled {
+    opacity: 0.4;
   }
   .gear:hover {
     color: var(--text-primary);

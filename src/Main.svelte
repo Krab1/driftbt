@@ -42,6 +42,14 @@
     keep(torrents.start());
     const focusSearch = () => topbar?.focusSearch();
     window.addEventListener("drift:focus-search", focusSearch);
+    // The webview's own menu (Back, Refresh, Print, Save as…) is a web-page leftover. Keep it only where it helps:
+    // text fields (Cut/Copy/Paste), and in dev builds (Inspect).
+    const noBrowserMenu = (e: MouseEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (!import.meta.env.DEV && !el?.closest("input, textarea, [contenteditable]")) e.preventDefault();
+    };
+    window.addEventListener("contextmenu", noBrowserMenu);
+    stops.push(() => window.removeEventListener("contextmenu", noBrowserMenu));
     keep(api.onDetails((d) => (ui.details = d)));
     keep(api.onCompleted((c) => ui.toast(tr("{name} finished downloading", { name: c.name }))));
     keep(api.onOpenSources(openSources));
