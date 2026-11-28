@@ -452,7 +452,8 @@
   }
   th {
     position: sticky;
-    top: 0;
+    /* Over the pane's 4px top padding, or scrolled rows show through above the header. */
+    top: -4px;
     background: var(--bg);
     text-align: left;
     font-weight: 400;
