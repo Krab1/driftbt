@@ -220,11 +220,13 @@
         {:else if !d || d.peers.length === 0}
           <p class="hint">{stats.state === "paused" ? tr("Resume the torrent to connect to peers.") : tr("No peers connected yet.")}</p>
         {:else}
-          <table>
+          <!-- Fixed column widths: sized from their content, the columns jumped as peers came and went. -->
+          <table class="peers">
+            <colgroup><col class="c-addr" /><col class="c-client" /><col class="c-via" /><col class="c-bytes" /><col class="c-bytes" /></colgroup>
             <thead><tr><th>{tr("Address")}</th><th>{tr("Client")}</th><th>{tr("Via")}</th><th class="r">{tr("Downloaded")}</th><th class="r">{tr("Uploaded")}</th></tr></thead>
             <tbody>
               {#each d.peers as p (p.addr)}
-                <tr><td class="mono"><span class="addr"><Flag code={p.country} />{p.addr}</span></td><td>{p.client ?? "—"}</td><td>{p.transport.toUpperCase() || "—"}</td><td class="r num">{formatBytes(p.downloaded_bytes)}</td><td class="r num">{formatBytes(p.uploaded_bytes)}</td></tr>
+                <tr><td class="mono"><span class="addr"><Flag code={p.country} /><span class="cut" title={p.addr}>{p.addr}</span></span></td><td title={p.client ?? undefined}>{p.client ?? "—"}</td><td>{p.transport.toUpperCase() || "—"}</td><td class="r num">{formatBytes(p.downloaded_bytes)}</td><td class="r num">{formatBytes(p.uploaded_bytes)}</td></tr>
               {/each}
             </tbody>
           </table>
@@ -449,6 +451,23 @@
   table {
     width: 100%;
     border-collapse: collapse;
+    /* Starts over the pane's 4px top padding, where the header sticks: it stays put when scrolling starts. */
+    margin-top: -4px;
+  }
+  .peers {
+    table-layout: fixed;
+  }
+  .c-addr {
+    width: 32%;
+  }
+  .c-client {
+    width: 30%;
+  }
+  .c-via {
+    width: 10%;
+  }
+  .c-bytes {
+    width: 14%;
   }
   th {
     position: sticky;
@@ -462,14 +481,26 @@
     padding: 6px 8px 6px 0;
   }
   .addr {
-    display: inline-flex;
+    display: flex;
     align-items: center;
     gap: 8px;
+    min-width: 0;
+  }
+  .addr :global(img),
+  .addr :global(.none) {
+    flex: none;
   }
   td {
     padding: 4px 8px 4px 0;
     border-top: 1px solid var(--border);
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .cut {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .r {
     text-align: right;
