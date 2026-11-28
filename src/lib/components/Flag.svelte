@@ -1,23 +1,19 @@
 <script lang="ts">
-  // Windows has no flag emoji, so flags are SVG files (flag-icons, MIT), loaded one at a time when first shown.
-  const files = import.meta.glob("/node_modules/flag-icons/flags/4x3/*.svg", { query: "?url", import: "default" });
+  // Windows has no flag emoji, so flags are SVG files (flag-icons, MIT). Only their URLs are bundled (eager), so the
+  // image is known at once: an async lookup blanked every flag on each peer-list refresh, which made the tab flicker.
+  // The browser still fetches each SVG only when it is shown.
+  const files = import.meta.glob<string>("/node_modules/flag-icons/flags/4x3/*.svg", { query: "?url", import: "default", eager: true });
   const names = new Intl.DisplayNames(undefined, { type: "region" });
 
   let { code }: { code: string | null } = $props();
 
-  let src = $state("");
+  const src = $derived(code ? (files[`/node_modules/flag-icons/flags/4x3/${code.toLowerCase()}.svg`] ?? "") : "");
   const name = $derived.by(() => {
     try {
       return code ? (names.of(code.toUpperCase()) ?? code) : "";
     } catch {
       return code ?? "";
     }
-  });
-
-  $effect(() => {
-    const load = code ? files[`/node_modules/flag-icons/flags/4x3/${code.toLowerCase()}.svg`] : undefined;
-    src = "";
-    if (load) void load().then((u) => (src = u as string));
   });
 </script>
 
