@@ -1417,7 +1417,8 @@ impl TorrentEngine for RqbitEngine {
                     .collect()
             })
             .unwrap_or_default();
-        peers.sort_by_key(|p| std::cmp::Reverse(p.downloaded_bytes + p.uploaded_bytes));
+        // Stable order: sorting by traffic reshuffled the rows every refresh (and ties came out in hash order).
+        peers.sort_by(|a, b| a.addr.cmp(&b.addr));
         let mut trackers: Vec<String> = h.shared().trackers.iter().map(|u| u.to_string()).collect();
         trackers.sort();
         Ok(TorrentDetails { stats, files, peers, trackers, save_path: h.output_folder().to_string_lossy().into_owned() })

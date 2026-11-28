@@ -119,7 +119,7 @@ pub struct TorrentDetails {
     pub stats: TorrentStats,
     /// Empty until metadata is known (magnets).
     pub files: Vec<FileDetails>,
-    /// Connected peers, busiest first. Empty while paused.
+    /// Connected peers, in a fixed (address) order so rows don't jump between refreshes. Empty while paused.
     pub peers: Vec<PeerInfo>,
     pub trackers: Vec<String>,
     /// Folder the torrent is saved in.
