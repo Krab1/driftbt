@@ -538,6 +538,8 @@
   "Something went wrong with this torrent. Try resuming it.": "С этим торрентом что-то пошло не так. Попробуйте возобновить его.",
   "Can't update while torrent initializing, try again later.": "Нельзя изменить, пока торрент инициализируется, попробуйте позже.",
   "The torrent engine hit a problem. Try again.": "Возникла проблема в движке торрентов. Попробуйте ещё раз.",
+  "Drift can't use this torrent: its file list is damaged or in a format that isn't supported.": "Drift не может использовать этот торрент: список файлов повреждён или в неподдерживаемом формате.",
+  "Nobody has sent this torrent's details yet. Still looking…": "Сведения об этом торренте пока никто не прислал. Поиск продолжается…",
   "Seeding goal reached": "Цель раздачи достигнута",
   "Files missing. Resume to download them again, or remove the torrent": "Файлы пропали. Возобновите, чтобы скачать их заново, или удалите торрент",
   "Moving files…": "Перемещение файлов…",

@@ -83,12 +83,23 @@ struct State {
     shares: (HashMap<TorrentId, bandwidth::Share>, HashMap<TorrentId, bandwidth::Share>),
 }
 
+/// Between two tries to fetch a magnet's details.
+const LOOKUP_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
+/// Each try is twice as long as the one before, up to this: one slow peer gets to finish, and trackers aren't asked
+/// every minute.
+const LONGEST_LOOKUP: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+/// An address is one download: a search source's link can take minutes, and asking for it twice can count twice.
+const ADDRESS_LOOKUP: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const SLOW_LOOKUP_NOTE: &str = "Nobody has sent this torrent's details yet. Still looking…";
+
 /// A torrent that is being added in the background, waiting for its details.
 struct Adding {
     name: String,
     /// Plain-language reason it failed; the row stays so it can be retried or removed.
     error: Option<String>,
     error_detail: Option<String>,
+    /// A whole try went by with nobody sending its details; it keeps trying, and the row says so.
+    slow: bool,
     /// The user paused it while it was still waiting: it is paused as soon as it exists.
     paused: bool,
     /// Wakes the background task to try again after a failure.
@@ -402,14 +413,17 @@ impl Manager {
                 let pending = source.map(|source| PendingAdd { source, only_files: req.only_files.clone(), paused: req.paused });
                 st.lib.insert(id.clone(), TorrentMeta { category: category.clone(), tags: tags.clone(), position, added_at: now_secs(), pending, ..Default::default() });
             }
-            st.adding.insert(id.clone(), Adding { name, error: None, error_detail: None, paused: req.paused, retry: Default::default(), task: None });
+            st.adding.insert(id.clone(), Adding { name, error: None, error_detail: None, slow: false, paused: req.paused, retry: Default::default(), task: None });
             self.save(&mut st);
         }
         self.spawn_add(id.clone(), req, category, tags);
         Ok(id)
     }
 
-    fn spawn_add(self: &Arc<Self>, key: TorrentId, req: AddRequest, category: Option<String>, tags: Vec<String>) {
+    fn spawn_add(self: &Arc<Self>, key: TorrentId, mut req: AddRequest, category: Option<String>, tags: Vec<String>) {
+        if matches!(req.source, AddSource::Url(_)) {
+            req.patience = ADDRESS_LOOKUP;
+        }
         let me = self.clone();
         let k = key.clone();
         let retry = self.state.lock().unwrap().adding.get(&key).map(|a| a.retry.clone()).unwrap_or_default();
@@ -417,6 +431,14 @@ impl Manager {
             let real = loop {
                 match me.add(req.clone(), category.clone(), tags.clone()).await {
                     Ok(real) => break real,
+                    // Not a failure: a rare magnet can take hours to be answered, so it is asked for afresh until it is.
+                    Err(EngineError::Timeout) if matches!(req.source, AddSource::Magnet(_)) => {
+                        req.patience = (req.patience * 2).min(LONGEST_LOOKUP);
+                        if let Some(a) = me.state.lock().unwrap().adding.get_mut(&k) {
+                            a.slow = true;
+                        }
+                        tokio::time::sleep(LOOKUP_PAUSE).await;
+                    }
                     Err(e) => {
                         let e = crate::errors::ApiError::from(e);
                         if let Some(a) = me.state.lock().unwrap().adding.get_mut(&k) {
@@ -428,6 +450,7 @@ impl Manager {
                         if let Some(a) = me.state.lock().unwrap().adding.get_mut(&k) {
                             a.error = None;
                             a.error_detail = None;
+                            a.slow = false;
                         }
                     }
                 }
@@ -491,7 +514,7 @@ impl Manager {
         req.only_files = p.only_files;
         req.paused = p.paused;
         let p_paused = p.paused;
-        self.state.lock().unwrap().adding.insert(id.clone(), Adding { name, error: None, error_detail: None, paused: p_paused, retry: Default::default(), task: None });
+        self.state.lock().unwrap().adding.insert(id.clone(), Adding { name, error: None, error_detail: None, slow: false, paused: p_paused, retry: Default::default(), task: None });
         self.spawn_add(id, req, category, tags);
     }
 
@@ -889,7 +912,7 @@ impl Manager {
                 category: meta.and_then(|m| m.category.clone()),
                 tags: meta.map(|m| m.tags.clone()).unwrap_or_default(),
                 queue_pos: None,
-                note: None,
+                note: (a.slow && !failed && !a.paused).then(|| SLOW_LOOKUP_NOTE.to_string()),
                 added_at: meta.map(|m| m.added_at).filter(|&a| a > 0),
                 finished_at: None,
                 limit_down_kib: 0,
@@ -1216,6 +1239,47 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_magnet_nobody_answers_keeps_being_asked_for_and_says_so() {
+        let (engine, m, _) = setup(0);
+        let m = Arc::new(m);
+        engine.time_out_adds(1);
+        m.add_later(mag(4), None, vec![]).await.unwrap();
+        let mm = m.clone();
+        until("the first try to end", move || mm.state.lock().unwrap().adding.values().any(|a| a.slow)).await;
+        let v = m.snapshot().await.unwrap();
+        // Still unfinished work, not an error: "when downloads finish" must not take it for done.
+        assert_eq!((v[0].stats.state, v[0].stats.error.as_deref(), v[0].note.as_deref()), (TorrentState::Checking, None, Some(SLOW_LOOKUP_NOTE)));
+        let mm = m.clone();
+        until("the second try", move || mm.state.lock().unwrap().adding.is_empty()).await;
+        assert!(m.snapshot().await.unwrap()[0].stats.total_bytes > 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_address_that_does_not_answer_is_an_error_not_asked_for_over_and_over() {
+        let (engine, m, _) = setup(0);
+        let m = Arc::new(m);
+        engine.time_out_adds(1);
+        m.add_later(AddRequest::new(AddSource::Url("https://example.invalid/a.torrent".into())), None, vec![]).await.unwrap();
+        let mm = m.clone();
+        until("the failure", move || mm.state.lock().unwrap().adding.values().any(|a| a.error.is_some())).await;
+        let v = m.snapshot().await.unwrap();
+        assert_eq!((v[0].stats.state, v[0].note.as_deref()), (TorrentState::Error, None));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_a_magnet_between_tries_ends_it() {
+        let (engine, m, _) = setup(0);
+        let m = Arc::new(m);
+        engine.time_out_adds(1);
+        m.add_later(mag(4), None, vec![]).await.unwrap();
+        let mm = m.clone();
+        until("the first try to end", move || mm.state.lock().unwrap().adding.values().any(|a| a.slow)).await;
+        m.remove(&id(4), false).await.unwrap();
+        tokio::time::sleep(LOOKUP_PAUSE + std::time::Duration::from_millis(300)).await;
+        assert!(m.snapshot().await.unwrap().is_empty() && engine.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn resume_on_a_failed_add_tries_again_and_the_torrent_then_appears() {
         let (engine, m, _) = setup(0);
         let m = Arc::new(m);
@@ -1237,7 +1301,7 @@ mod tests {
         let m = Arc::new(m);
         m.add(mag(3), None, vec![]).await.unwrap();
         // A second add of the same torrent by another route is still waiting (its row is in `adding`).
-        m.state.lock().unwrap().adding.insert(id(3), Adding { name: "x".into(), error: None, error_detail: None, paused: false, retry: Default::default(), task: None });
+        m.state.lock().unwrap().adding.insert(id(3), Adding { name: "x".into(), error: None, error_detail: None, slow: false, paused: false, retry: Default::default(), task: None });
         m.pause(&id(3)).await.unwrap();
         assert_eq!(engine.details(&id(3)).await.unwrap().stats.state, TorrentState::Paused, "the guard's pause reaches the engine");
         m.resume(&id(3)).await.unwrap();

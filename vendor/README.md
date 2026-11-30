@@ -1,6 +1,6 @@
 # vendor/
 
-`librqbit/` is librqbit 9.0.1 exactly as published on crates.io, plus two patches (search for `DRIFT PATCH`):
+`librqbit/` is librqbit 9.1.0 exactly as published on crates.io, plus two patches (search for `DRIFT PATCH`):
 
 - `TorrentStateLive::ratelimits()` is made public so Drift can change a running torrent's speed cap without
   restarting it (bandwidth priority, `core::bandwidth`).

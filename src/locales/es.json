@@ -531,6 +531,8 @@
   "Something went wrong with this torrent. Try resuming it.": "Algo ha salido mal con este torrent. Intenta reanudarlo.",
   "Can't update while torrent initializing, try again later.": "No se puede actualizar mientras el torrent se inicializa; inténtalo más tarde.",
   "The torrent engine hit a problem. Try again.": "El motor de torrents ha tenido un problema. Inténtalo de nuevo.",
+  "Drift can't use this torrent: its file list is damaged or in a format that isn't supported.": "Drift no puede usar este torrent: su lista de archivos está dañada o en un formato no compatible.",
+  "Nobody has sent this torrent's details yet. Still looking…": "Nadie ha enviado aún los detalles de este torrent. Seguimos buscando…",
   "Seeding goal reached": "Objetivo de siembra alcanzado",
   "Files missing. Resume to download them again, or remove the torrent": "Faltan archivos. Reanuda para descargarlos de nuevo, o elimina el torrent",
   "Moving files…": "Moviendo archivos…",

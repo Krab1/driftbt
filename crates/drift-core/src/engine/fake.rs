@@ -15,6 +15,8 @@ pub struct FakeEngine {
     hold_adds: std::sync::atomic::AtomicBool,
     /// Test hook: `add` fails with this text.
     fail_adds: Mutex<Option<String>>,
+    /// Test hook: this many adds end in `Timeout` first.
+    time_out_adds: std::sync::atomic::AtomicUsize,
 }
 
 #[derive(Default)]
@@ -48,6 +50,11 @@ impl FakeEngine {
     /// Test helper: make `add` fail (or work again with `None`).
     pub fn fail_adds(&self, why: Option<&str>) {
         *self.fail_adds.lock().unwrap() = why.map(str::to_string);
+    }
+
+    /// Test helper: the next `n` adds find nobody who can send the details.
+    pub fn time_out_adds(&self, n: usize) {
+        self.time_out_adds.store(n, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Test helper: what a restarted engine looks like, with no per-torrent limits in force.
@@ -216,6 +223,10 @@ impl TorrentEngine for FakeEngine {
         }
         if let Some(why) = self.fail_adds.lock().unwrap().clone() {
             return Err(EngineError::Backend(why));
+        }
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.time_out_adds.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
+            return Err(EngineError::Timeout);
         }
         let AddSource::Magnet(m) = &req.source else {
             return Err(EngineError::InvalidInput("fake engine only accepts magnets".into()));

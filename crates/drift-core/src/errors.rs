@@ -54,6 +54,21 @@ impl From<crate::engine::EngineError> for ApiError {
             E::Timeout => Self::new("timeout", "Couldn't fetch the torrent info. Check the link, or try again in a moment."),
             E::Backend(raw) => {
                 eprintln!("engine error: {raw}");
+                // What the engine says of a torrent whose own file list or format it refuses: trying again can't help.
+                const UNREADABLE: [&str; 9] = [
+                    "duplicate filenames in torrent",
+                    "no files in torrent",
+                    "empty filename in torrent",
+                    "torrent has a file with no name",
+                    "torrent can't be both",
+                    "expected multi-file torrent",
+                    "path traversal detected",
+                    "suspicious separator in filename",
+                    "torrent with 0 length",
+                ];
+                if UNREADABLE.iter().any(|u| raw.contains(u)) {
+                    return Self::new("unreadable", "Drift can't use this torrent: its file list is damaged or in a format that isn't supported.").with_detail(raw);
+                }
                 // The engine won't change a torrent's files while it is still checking what is on disk; it works a moment later.
                 let message = if raw.contains("initializing torrent") { "Can't update while torrent initializing, try again later." } else { "The torrent engine hit a problem. Try again." };
                 Self::new("engine", message).with_detail(raw)
@@ -81,6 +96,17 @@ mod tests {
         assert_eq!(e.message, "Can't update while torrent initializing, try again later.");
         let other: super::ApiError = crate::engine::EngineError::Backend("boom".into()).into();
         assert!(!other.message.contains("initializing"));
+    }
+
+    #[test]
+    fn a_torrent_the_engine_refuses_is_not_a_try_again() {
+        let say = |raw: &str| super::ApiError::from(crate::engine::EngineError::Backend(raw.into()));
+        for raw in ["duplicate filenames in torrent", "path traversal detected, \"..\" in filename"] {
+            assert_eq!((say(raw).code, say(raw).detail.as_deref()), ("unreadable", Some(raw)));
+        }
+        assert_eq!(say("error renaming persistence file").code, "engine");
+        assert_eq!(say("error creating a new file (because allow_overwrite = false) \"D:\\v2 torrents\\a\"").code, "engine");
+        assert!(say("can't update initializing torrent").message.contains("initializing"));
     }
 
     #[test]

@@ -1120,12 +1120,12 @@ impl RqbitEngine {
     }
 
     /// A list-only add: what the torrent holds, plus the torrent itself and the peers that answered.
-    async fn look(&self, source: AddSource) -> Result<(TorrentPreview, Vec<u8>, Vec<SocketAddr>)> {
+    async fn look(&self, source: AddSource, limit: Duration) -> Result<(TorrentPreview, Vec<u8>, Vec<SocketAddr>)> {
         validate(&source)?;
         let opts = AddTorrentOptions { list_only: true, ..Default::default() };
         let session = self.session();
         let fut = session.add_torrent(to_add(source), Some(opts));
-        let resp = tokio::time::timeout(Duration::from_secs(30), fut)
+        let resp = tokio::time::timeout(limit, fut)
             .await
             .map_err(|_| EngineError::Timeout)?
             .map_err(backend)?;
@@ -1136,6 +1136,8 @@ impl RqbitEngine {
             .info
             .iter_file_details()
             .enumerate()
+            // Padding (what hybrid v1+v2 torrents put between files) is never on disk: not something to choose.
+            .filter(|(_, f)| !f.attrs().padding)
             .map(|(index, f)| PreviewFile { index, path: f.filename.to_pathbuf().to_string_lossy().into_owned(), size: f.len })
             .collect();
         let id = TorrentId(l.info_hash.as_string());
@@ -1164,7 +1166,7 @@ impl RqbitEngine {
 
     fn saved(&self, id: &TorrentId) -> Result<Saved> {
         let h = self.handle(id)?;
-        let (bytes, files) = h.with_metadata(|m| (m.torrent_bytes.to_vec(), m.file_infos.iter().map(|f| f.relative_filename.clone()).collect::<Vec<_>>())).map_err(backend)?;
+        let (bytes, files) = h.with_metadata(|m| (m.torrent_bytes.to_vec(), m.file_infos.iter().filter(|f| !f.attrs.padding).map(|f| f.relative_filename.clone()).collect::<Vec<_>>())).map_err(backend)?;
         if bytes.is_empty() {
             return Err(EngineError::Backend("The torrent's details haven't arrived yet. Try again in a moment.".into()));
         }
@@ -1318,24 +1320,16 @@ impl TorrentEngine for RqbitEngine {
         });
         let output_folder = match &req.output_dir {
             None => None,
-            Some(base) => Some(match self.look(req.source.clone()).await {
-                Ok((p, bytes, seen)) => {
-                    if !matches!(source, AddSource::FileBytes(_)) {
-                        source = AddSource::FileBytes(bytes);
-                        peers.extend(seen);
-                    }
-                    torrent_folder(base, &p.name, p.files.len(), req.folder_for_single)
+            // A magnet nobody answers yet ends in `Timeout`, and the manager asks again: librqbit's own wait has no end
+            // and never goes back to a peer that failed once.
+            Some(base) => {
+                let (p, bytes, seen) = self.look(req.source.clone(), req.patience).await?;
+                if !matches!(source, AddSource::FileBytes(_)) {
+                    source = AddSource::FileBytes(bytes);
+                    peers.extend(seen);
                 }
-                // A magnet nobody answers yet: keep it out of the save folder's root until the name is known.
-                Err(EngineError::Timeout) => {
-                    let hash = match &req.source {
-                        AddSource::Magnet(m) => librqbit::Magnet::parse(m).ok().and_then(|m| m.as_id20()).map(|h| h.as_string()).unwrap_or_default(),
-                        _ => String::new(),
-                    };
-                    base.join(format!("magnet-{}", hash.chars().take(8).collect::<String>()))
-                }
-                Err(e) => return Err(e),
-            }),
+                Some(torrent_folder(base, &p.name, p.files.len(), req.folder_for_single))
+            }
         };
         let mut last = String::new();
         for attempt in 0..4 {
@@ -1364,12 +1358,16 @@ impl TorrentEngine for RqbitEngine {
     }
 
     async fn inspect(&self, source: AddSource) -> Result<TorrentPreview> {
-        self.look(source).await.map(|(preview, _, _)| preview)
+        self.look(source, Duration::from_secs(30)).await.map(|(preview, _, _)| preview)
     }
 
     async fn open_file(&self, id: &TorrentId, file: usize) -> Result<OpenFile> {
         let h = self.handle(id)?;
-        let stream = h.stream(file).await.map_err(backend)?;
+        // It waits for a check to end, however long that takes (for good, if the torrent is paused during it).
+        let stream = tokio::time::timeout(Duration::from_millis(500), h.stream(file))
+            .await
+            .map_err(|_| EngineError::Backend("the torrent is still being checked".into()))?
+            .map_err(backend)?;
         let len = stream.len();
         Ok(OpenFile { len, reader: Box::new(Box::pin(stream)) })
     }
@@ -1390,6 +1388,7 @@ impl TorrentEngine for RqbitEngine {
                 m.file_infos
                     .iter()
                     .enumerate()
+                    .filter(|(_, f)| !f.attrs.padding)
                     .map(|(i, f)| FileDetails {
                         index: i,
                         path: f.relative_filename.to_string_lossy().into_owned(),
@@ -2818,6 +2817,95 @@ mod tests {
         second.shutdown().await;
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A hybrid v1+v2 torrent puts padding between its files and names it by size, so the same padding "file" comes up
+    /// again and again. That is not a clash: it downloads, and the padding is nowhere to be seen.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_torrent_with_repeated_padding_names_downloads_and_hides_the_padding() {
+        let root = scratch("padding");
+        let (src, dl, dest) = (root.join("src"), root.join("dl"), root.join("moved"));
+        let album = src.join("album");
+        std::fs::create_dir_all(&album).unwrap();
+        // 1000 bytes of file and zeros up to the next 64 KiB piece, twice; b and d are then renamed to the same padding.
+        for (n, len, byte) in [("a", 1000, 1u8), ("b", 64_536, 0), ("c", 1000, 2), ("d", 64_536, 0)] {
+            std::fs::write(album.join(n), vec![byte; len]).unwrap();
+        }
+        let opts = CreateTorrentOptions { piece_length: Some(65_536), ..Default::default() };
+        let plain = create_torrent(&album, opts, &BlockingSpawner::new(1)).await.unwrap().as_bytes().unwrap();
+        let mut bytes = plain.to_vec();
+        for n in ["b", "d"] {
+            let find = format!("d6:lengthi64536e4:pathl1:{n}ee").into_bytes();
+            let at = bytes.windows(find.len()).position(|w| w == find).expect("the file entry");
+            bytes.splice(at..at + find.len(), *b"d4:attr1:p6:lengthi64536e4:pathl4:.pad5:64536ee");
+        }
+        std::fs::remove_file(album.join("b")).unwrap();
+        std::fs::remove_file(album.join("d")).unwrap();
+
+        let loopback: SocketAddr = ([127, 0, 0, 1], 0).into();
+        let seed_opts = SessionOptions { dht: None, disable_local_service_discovery: true, listen: Some(ListenerOptions { listen_addr: loopback, ..Default::default() }), ..Default::default() };
+        let session = Session::new_with_opts(src.clone(), seed_opts).await.unwrap();
+        let add = AddTorrentOptions { overwrite: true, output_folder: Some(album.to_string_lossy().into_owned()), ..Default::default() };
+        session.add_torrent(AddTorrent::from_bytes(bytes.clone()), Some(add)).await.unwrap();
+
+        let engine = RqbitEngine::new(engine_cfg(&dl, None)).await.unwrap();
+        let preview = engine.inspect(AddSource::FileBytes(bytes.clone())).await.unwrap();
+        assert_eq!(preview.files.iter().map(|f| (f.index, f.path.as_str())).collect::<Vec<_>>(), [(0, "a"), (2, "c")]);
+        assert_eq!(preview.total_bytes, 2000);
+
+        let mut req = AddRequest::new(AddSource::FileBytes(bytes));
+        req.output_dir = Some(dl.clone());
+        req.peers = vec![SocketAddr::from(([127, 0, 0, 1], session.listen_addr().unwrap().port()))];
+        // Choosing every file there is to choose, by its own number, is the whole torrent.
+        req.only_files = Some(vec![0, 2]);
+        let id = engine.add(req).await.unwrap();
+        assert_eq!(state_after(&engine, &id, 30).await.0, TorrentState::Seeding);
+        let d = engine.details(&id).await.unwrap();
+        assert_eq!(d.files.iter().map(|f| (f.index, f.selected, f.progress_bytes)).collect::<Vec<_>>(), [(0, true, 1000), (2, true, 1000)]);
+        assert_eq!(std::fs::read(dl.join("album/a")).unwrap(), vec![1; 1000]);
+        assert_eq!(std::fs::read(dl.join("album/c")).unwrap(), vec![2; 1000]);
+        assert!(!dl.join("album/.pad").exists(), "padding is never written");
+
+        engine.relocate(&id, &dest).await.unwrap();
+        assert_eq!(state_after(&engine, &id, 30).await.0, TorrentState::Seeding);
+        assert!(dest.join("album/c").exists() && !dest.join("album/.pad").exists());
+        engine.remove(&id, true).await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A magnet nobody answers ends in `Timeout` with nothing added, so that it can be asked for again.
+    #[tokio::test]
+    async fn adding_a_magnet_nobody_answers_ends_in_a_timeout() {
+        let root = scratch("silent-magnet");
+        let engine = RqbitEngine::new(engine_cfg(&root, None)).await.unwrap();
+        let mut req = AddRequest::new(AddSource::Magnet(format!("magnet:?xt=urn:btih:{}", "7".repeat(40))));
+        (req.output_dir, req.patience) = (Some(root.clone()), Duration::from_secs(1));
+        assert!(matches!(engine.add(req).await, Err(EngineError::Timeout)));
+        assert!(engine.list().await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// On Windows a datagram longer than the buffer it is read into is an error. It used to end the DHT until the next
+    /// start, and with it every magnet that has no tracker.
+    #[tokio::test]
+    async fn one_oversized_packet_does_not_stop_the_dht() {
+        use librqbit::dht::{DhtBuilder, DhtConfig};
+        // Nobody answers here: the DHT under test talks to no one outside this machine.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let dht = DhtBuilder::with_config(DhtConfig {
+            bootstrap_addrs: Some(vec![silent.local_addr().unwrap().to_string()]),
+            listen_addr: Some(([127, 0, 0, 1], 0).into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let to = SocketAddr::from(([127, 0, 0, 1], dht.listen_addr().port()));
+        let us = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        us.send_to(&[b'x'; 20_000], to).await.unwrap();
+        us.send_to(b"d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe", to).await.unwrap();
+        let mut buf = [0u8; 2048];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), us.recv_from(&mut buf)).await.expect("the DHT still answers").unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("2:aa"), "a reply to our ping");
     }
 
     /// "Pause all" right after a start, while the restored torrents are still being checked (most of them waiting their

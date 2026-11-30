@@ -2,6 +2,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -31,11 +32,13 @@ pub struct AddRequest {
     pub peers: Vec<SocketAddr>,
     /// A single-file torrent goes in a folder named after it instead of straight into the save folder.
     pub folder_for_single: bool,
+    /// How long fetching the details may take before `add` ends in `Timeout`.
+    pub patience: Duration,
 }
 
 impl AddRequest {
     pub fn new(source: AddSource) -> Self {
-        Self { source, output_dir: None, only_files: None, paused: false, peers: Vec::new(), folder_for_single: false }
+        Self { source, output_dir: None, only_files: None, paused: false, peers: Vec::new(), folder_for_single: false, patience: Duration::from_secs(60) }
     }
 }
 

@@ -39,7 +39,8 @@ pub type Result<T> = std::result::Result<T, EngineError>;
 
 #[async_trait]
 pub trait TorrentEngine: Send + Sync {
-    /// Adding a torrent that is already managed returns its existing id.
+    /// Adding a torrent that is already managed returns its existing id. `Timeout` means the details didn't come within
+    /// `AddRequest::patience`: nothing was added, and asking again is how to keep waiting.
     async fn add(&self, req: AddRequest) -> Result<TorrentId>;
     /// Read a torrent's name and file list without starting it. Magnets are resolved from peers and
     /// may return `Timeout`.

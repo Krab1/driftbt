@@ -5,7 +5,7 @@ Scope control: anything not here needs approval. "Engine" = comes from librqbit;
 ## MVP (M1–M3): a client you can use daily
 | Feature | Source | Notes |
 |---|---|---|
-| Add by magnet, .torrent file, URL | Engine | Paste anywhere in the window, drag-drop, Add dialog. Adding returns at once: a magnet or address shows in the list as "Fetching torrent info…" under its `dn=` name and becomes the real torrent when the details arrive (all files chosen; the Add dialog's file choice is kept if it was made). Survives a restart. |
+| Add by magnet, .torrent file, URL | Engine | Paste anywhere in the window, drag-drop, Add dialog. Adding returns at once: a magnet or address shows in the list as "Fetching torrent info…" under its `dn=` name and becomes the real torrent when the details arrive (all files chosen; the Add dialog's file choice is kept if it was made). A magnet nobody answers is asked for again until it is. Survives a restart. |
 | Open magnet links and .torrent files with the app | Ours | Single-instance forwarding built (M2-03); the installer registers the `magnet:` scheme and `.torrent` association (M3-04) |
 | Pause / resume / remove (keep or delete data) | Engine | Remove asks once, remembers choice |
 | Torrent list with progress, speed, ETA, size | Ours | Virtualised, sortable, tabular numerals |
