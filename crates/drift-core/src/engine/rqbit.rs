@@ -231,6 +231,12 @@ mod sparse_storage {
         type Storage = Box<dyn TorrentStorage>;
 
         fn create(&self, shared: &ManagedTorrentShared, metadata: &TorrentMetadata) -> anyhow::Result<Box<dyn TorrentStorage>> {
+            // The one gate every torrent passes (added, magnet, restored) before anything touches the disk. librqbit
+            // accepts a `:`, and on Windows `folder.join("D:x")` leaves the folder (`a:b` writes a hidden stream).
+            for f in &metadata.file_infos {
+                let safe = f.relative_filename.components().all(|c| matches!(c, std::path::Component::Normal(s) if !s.to_string_lossy().contains(':')));
+                anyhow::ensure!(safe, "unsafe file path in torrent: {:?}", f.relative_filename);
+            }
             let files = Arc::new(Files {
                 hash: shared.info_hash,
                 link: self.0.clone(),
@@ -1233,8 +1239,9 @@ fn to_add(source: AddSource) -> AddTorrent<'static> {
 
 /// The folder name a torrent gets: its name with the characters Windows forbids replaced.
 fn folder_name(name: &str) -> String {
-    let clean: String = name.chars().map(|c| if r#"/:*?"<>|"#.contains(c) || c.is_control() { '_' } else { c }).collect();
-    let clean = clean.trim().trim_end_matches('.').trim();
+    let clean: String = name.chars().map(|c| if r#"/\:*?"<>|"#.contains(c) || c.is_control() { '_' } else { c }).collect();
+    // Dots and spaces go together: trimmed one kind at a time, `.. .` would be left as `..`.
+    let clean = clean.trim_start().trim_end_matches(|c: char| c == '.' || c.is_whitespace());
     if clean.is_empty() { "torrent".into() } else { clean.into() }
 }
 
@@ -1318,19 +1325,16 @@ impl TorrentEngine for RqbitEngine {
             AddSource::Magnet(m) => librqbit::Magnet::parse(m).ok().and_then(|m| m.get_select_only()),
             _ => None,
         });
-        let output_folder = match &req.output_dir {
-            None => None,
-            // A magnet nobody answers yet ends in `Timeout`, and the manager asks again: librqbit's own wait has no end
-            // and never goes back to a peer that failed once.
-            Some(base) => {
-                let (p, bytes, seen) = self.look(req.source.clone(), req.patience).await?;
-                if !matches!(source, AddSource::FileBytes(_)) {
-                    source = AddSource::FileBytes(bytes);
-                    peers.extend(seen);
-                }
-                Some(torrent_folder(base, &p.name, p.files.len(), req.folder_for_single))
-            }
-        };
+        // Never left to librqbit: the folder it picks for a nameless torrent comes from a file name and can be `..`.
+        let base = req.output_dir.clone().unwrap_or_else(|| self.cfg.lock().unwrap().output_dir.clone());
+        // A magnet nobody answers yet ends in `Timeout`, and the manager asks again: librqbit's own wait has no end
+        // and never goes back to a peer that failed once.
+        let (p, bytes, seen) = self.look(req.source.clone(), req.patience).await?;
+        if !matches!(source, AddSource::FileBytes(_)) {
+            source = AddSource::FileBytes(bytes);
+            peers.extend(seen);
+        }
+        let output_folder = torrent_folder(&base, &p.name, p.files.len(), req.folder_for_single);
         let mut last = String::new();
         for attempt in 0..4 {
             if attempt > 0 {
@@ -1339,7 +1343,7 @@ impl TorrentEngine for RqbitEngine {
             let opts = AddTorrentOptions {
                 paused: req.paused,
                 only_files: only_files.clone(),
-                output_folder: output_folder.clone().map(|p| p.to_string_lossy().into_owned()),
+                output_folder: Some(output_folder.to_string_lossy().into_owned()),
                 initial_peers: (!peers.is_empty()).then(|| peers.clone()),
                 ..Default::default()
             };
@@ -2555,6 +2559,54 @@ mod tests {
         assert_eq!(torrent_folder(base, "one.iso", 1, true), PathBuf::from("E:\\hh\\one.iso"), "a single file gets a folder when asked");
         assert_eq!(torrent_folder(base, "a/b:c*", 2, false), PathBuf::from("E:\\hh\\a_b_c_"), "characters Windows forbids are replaced");
         assert_eq!(torrent_folder(base, "  ..  ", 2, false), PathBuf::from("E:\\hh\\torrent"));
+    }
+
+    /// A torrent's name comes from a stranger: it must never climb or jump out of the save folder.
+    #[test]
+    fn a_torrent_name_cannot_leave_the_save_folder() {
+        let base = Path::new("E:\\hh");
+        for name in ["..\\..\\x", "\\x", "\\\\host\\share", "a\\b", "..\\AppData\\Startup", "C:\\x", "..", ".. .", ".. ..", ". .", " .. . "] {
+            let folder = torrent_folder(base, name, 2, false);
+            // `parent()` alone would pass `E:\hh\..`, so the added part must be an ordinary name.
+            assert_eq!(folder.parent(), Some(base), "{name:?} became {folder:?}");
+            assert!(matches!(folder.components().next_back(), Some(std::path::Component::Normal(_))), "{name:?} became {folder:?}");
+        }
+    }
+
+    /// With no save folder given, librqbit names the folder itself: a nameless torrent led by `...x` gets `..`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_folder_librqbit_picks_cannot_leave_the_save_folder() {
+        let root = scratch("nameless");
+        let engine = RqbitEngine::new(RqbitConfig { output_dir: root.join("save"), listen: None, dht: false, upnp: false, persistence_dir: None, ..Default::default() })
+            .await
+            .unwrap();
+        let mut torrent = b"d4:infod5:filesld6:lengthi1e4:pathl4:...xeed6:lengthi1e4:pathl1:yeee12:piece lengthi16384e6:pieces20:".to_vec();
+        torrent.extend([0u8; 20]);
+        torrent.extend(b"ee");
+        let mut req = AddRequest::new(AddSource::FileBytes(torrent));
+        req.paused = true;
+        engine.add(req).await.unwrap();
+        assert!(!root.join("y").exists(), "nothing may be written above the save folder");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// librqbit refuses `..` in file paths but not a drive prefix, which `join` treats as a new base.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_path_with_a_drive_letter_is_refused() {
+        let root = scratch("drivepath");
+        let engine = RqbitEngine::new(RqbitConfig { output_dir: root.clone(), listen: None, dht: false, upnp: false, persistence_dir: None, ..Default::default() })
+            .await
+            .unwrap();
+        // Q: does not exist here, so nothing can be written even if the check is missing.
+        let mut torrent = b"d4:infod5:filesld6:lengthi1e4:pathl2:Q:5:x.exeeee4:name1:t12:piece lengthi16384e6:pieces20:".to_vec();
+        torrent.extend([0u8; 20]);
+        torrent.extend(b"ee");
+        let mut req = AddRequest::new(AddSource::FileBytes(torrent));
+        req.paused = true;
+        req.output_dir = Some(root.clone());
+        let err = engine.add(req).await.expect_err("a drive prefix must be refused").to_string();
+        assert!(err.contains("unsafe file path"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// With a save folder given (a category, or Settings), a multi-file torrent must not spill its folders into the

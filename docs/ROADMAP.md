@@ -111,6 +111,11 @@ Bugs found by the real-app run and fixed: ticker task spawned before the app sta
 | [x] M7-06 (actions are `move` and `notify`; renaming a file inside a torrent is not offered because it would break what the torrent seeds; the reference plugin moves a finished torrent and shows a notice) | `postprocess` kind: completion event → plugin → actions (move/notify) | Example plugin moves a completed torrent; failure shows a toast and never blocks seeding |
 | [x] M7-07 (Settings → General → Theme pack; one pack at a time, colours only; example in `docs/theme-pack-example.json`) | Theme packs (data-only JSON tokens) | Import a pack; invalid pack rejected with a plain message; contrast check warns below 4.5:1 |
 
+## Fixes
+| ID | Task | Acceptance |
+|---|---|---|
+| [x] FIX-01 (0.1.58: folder names drop `\` and trailing dots/spaces; the output folder is always chosen by Drift; file paths with `..` or `:` are refused before the disk is touched, Windows only. Covered by 3 engine tests; not tried in the running app) | A torrent's name or file paths could write outside the download folder | Nothing from a torrent is written outside the chosen folder |
+
 ## Working agreements for agents
 - Pick the first `[ ]` task whose dependencies are done; mark `[~]` before you start.
 - If an acceptance criterion cannot be met, stop and write why in the task row; do not weaken it silently.
