@@ -156,7 +156,7 @@
       <h1 class="sr-only">{tr("Drift")}</h1>
       <div class="listwrap"><TorrentList /></div>
       <DetailPanel />
-      {#if ui.menu}<ContextMenu />{/if}
+      {#if ui.menu}{#key ui.menu}<ContextMenu />{/key}{/if}
     </main>
   </div>
   <StatusBar />
