@@ -26,7 +26,7 @@ const BLOCK: usize = 16 << 10;
 struct Present {
     file: File,
     len: u64,
-    /// A piece with bytes of this file is right.
+    /// A piece with a whole block of this file, not all zeros, is right.
     proven: bool,
     /// It has bytes in a piece that is not finished.
     unsure: bool,
@@ -35,7 +35,9 @@ struct Present {
 /// `true` if files are there and all are the torrent's, finished or partly downloaded; `false` if there are none.
 ///
 /// Every piece they touch is read. In one that doesn't match, each file with data must itself look unfinished: it stops short
-/// there, or a whole block of it is zeros; and it must have a right piece elsewhere. That another file of the piece is missing
+/// there, or a whole block of it is zeros; and it must have a right piece elsewhere, with a whole block of it. Less than that can
+/// be known or guessed by whoever made the torrent (a first byte after a piece of filler), so a file too small to have a whole
+/// block in one piece is only used where all its pieces are right. That another file of the piece is missing
 /// proves nothing: this one could have been edited, and would be written over. So a set with a file missing is refused, unless
 /// the pieces next to the gap hold nothing of the others.
 // ponytail: a change the user made inside a piece in which the file also has an empty block passes for unfinished, and is
@@ -86,7 +88,7 @@ pub fn belongs(folder: &Path, files: &[Wanted], piece_len: u64, matches: impl Fn
         }
         let buf = &mut buf[..(to - from) as usize];
         buf.fill(0);
-        // Files with anything but zeros in this piece, and whether they look unfinished in it.
+        // Files with anything but zeros in this piece, whether they look unfinished in it, and whether it can prove them.
         let mut with_data = Vec::new();
         for i in touched() {
             let Some(p) = &mut there[i] else { continue };
@@ -101,20 +103,18 @@ pub fn belongs(folder: &Path, files: &[Wanted], piece_len: u64, matches: impl Fn
                 // Blocks count from the start of the piece.
                 let skip = ((a - from) as usize).next_multiple_of(BLOCK) - (a - from) as usize;
                 let empty_block = part.get(skip..).is_some_and(|p| p.as_chunks::<BLOCK>().0.iter().any(|b| b.iter().all(|&b| b == 0)));
-                with_data.push((i, stops_here || empty_block));
+                let whole_block = part.as_chunks::<BLOCK>().0.iter().any(|b| b.iter().any(|&b| b != 0));
+                with_data.push((i, stops_here || empty_block, whole_block));
             }
         }
         let right = matches(piece as u32, buf);
-        for (i, unfinished) in with_data {
+        for (i, unfinished, whole_block) in with_data {
             if !right && !unfinished {
                 return Err(taken(&files[i]));
             }
             let p = there[i].as_mut().expect("it was read");
-            if right {
-                p.proven = true;
-            } else {
-                p.unsure = true;
-            }
+            p.proven |= right && whole_block;
+            p.unsure |= !right;
         }
     }
     match there.iter().position(|p| p.as_ref().is_some_and(|p| p.unsure && !p.proven)) {
@@ -195,6 +195,28 @@ mod tests {
         no("edited next to a gap", &[("big", tagged.clone())], "big");
         no("edited next to a started file", &[("big", tagged), ("small", small[..10].to_vec())], "big");
         no("something in an empty file", &[("big", big), ("none", b"x".to_vec())], "none");
+    }
+
+    /// A torrent made to hit a file of which only the name and the first byte are known: that byte ends a piece of filler, and
+    /// the rest is one byte longer than the file, so it seems to stop short.
+    #[test]
+    fn a_right_piece_with_little_of_a_file_proves_nothing() {
+        let dir = std::env::temp_dir().join(format!("drift-existing-crafted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mine: Vec<u8> = (0..40_000).map(|i| (i * 11 % 251) as u8 | 1).collect();
+        std::fs::write(dir.join("mine.txt"), &mine).unwrap();
+        // Up to the last byte short of a block.
+        for known in [1, 500, BLOCK - 1] {
+            let len = mine.len() + 1;
+            let mut whole = vec![0; PIECE - known];
+            whole.extend(&mine[..known]);
+            whole.resize(PIECE - known + len, 7);
+            let files = [Wanted { path: "filler".into(), len: (PIECE - known) as u64, padding: true }, Wanted { path: "mine.txt".into(), len: len as u64, padding: false }];
+            let r = belongs(&dir, &files, PIECE as u64, |p, data| whole.chunks(PIECE).nth(p as usize) == Some(data));
+            assert!(matches!(&r, Err(Refused::Taken(p)) if p == Path::new("mine.txt")), "{known}: {r:?}");
+        }
+        assert_eq!(std::fs::read(dir.join("mine.txt")).unwrap(), mine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
