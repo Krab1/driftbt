@@ -17,7 +17,7 @@ drift-server --data-dir D:\drift-data --ui-dir D:\drift\ui
 
 First start creates the **access token** (256 random bits, kept in `<data-dir>/server.json`) and prints it once. Open `http://127.0.0.1:8793/`, paste the token, done. Settings are the same file format as the desktop app, so every option (speed limits, schedule, watch folder, proxy, IP lists, VPN guard, search sources) is in **Settings** in the web UI.
 
-Stop it with Ctrl+C: it saves the session and exits.
+Stop it with Ctrl+C, `systemctl stop` or `docker stop` (SIGTERM), or on Windows Ctrl+Break or closing its console: it lets open requests finish for 3 s, ends its simulator plugins, saves the session and exits, in under 10 s. A move of files that is cut off is finished or undone at the next start.
 
 If `settings.json` is there but can't be read (another program holds it, or it is damaged), the server says so and exits without starting any torrent, because the proxy and the VPN guard are set in it. Put back a good copy, or delete it to start over with the first-run settings.
 

@@ -1,5 +1,6 @@
 //! drift-server: Drift without a window. Same engine, queue and rules; controlled over HTTP (see docs/HEADLESS.md).
 
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -84,12 +85,43 @@ fn load_or_create_token(dir: &std::path::Path) -> Result<(String, bool), String>
     Ok((token, true))
 }
 
+/// Ends when somebody asks the server to stop: Ctrl+C, `systemctl stop` or `docker stop` (SIGTERM), or on Windows a closed
+/// console, Ctrl+Break or the computer shutting down.
+async fn asked_to_stop() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            r = tokio::signal::ctrl_c() => r,
+            _ = term.recv() => Ok(()),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        let (mut brk, mut close, mut shutdown) = (windows::ctrl_break()?, windows::ctrl_close()?, windows::ctrl_shutdown()?);
+        tokio::select! {
+            r = tokio::signal::ctrl_c() => r,
+            _ = brk.recv() => Ok(()),
+            _ = close.recv() => Ok(()),
+            _ = shutdown.recv() => Ok(()),
+        }
+    }
+}
+
+/// Together under the 10 s after which `docker stop` kills.
+const REQUESTS_END: Duration = Duration::from_secs(3);
+const SIMULATORS_END: Duration = Duration::from_secs(2);
+const ENGINE_END: Duration = Duration::from_secs(4);
+
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
         eprintln!("drift-server: {e}");
         std::process::exit(1);
     }
+    // Not by returning: that waits for file work in the background, a long move say. The next start picks a move up again.
+    std::process::exit(0);
 }
 
 async fn run() -> Result<(), String> {
@@ -154,7 +186,7 @@ async fn run() -> Result<(), String> {
     svc.switch_off_unapproved_plugins();
     svc.migrate_search_to_plugins().await;
     let (tx, _) = broadcast::channel::<Event>(16);
-    let shared = Arc::new(Shared { svc, token: token.clone(), events: tx.clone(), guard: Mutex::new(GuardStatus { state: drift_core::guard::Verdict::Off, paused: 0 }), ui_dir: args.ui_dir.clone() });
+    let shared = Arc::new(Shared { svc, token: token.clone(), events: tx.clone(), guard: Mutex::new(GuardStatus { state: drift_core::guard::Verdict::Off, paused: 0 }), ui_dir: args.ui_dir.clone(), stopping: Default::default() });
 
     // Adds that were still waiting for their details when the server last stopped.
     {
@@ -218,11 +250,11 @@ async fn run() -> Result<(), String> {
             let _ = tx.send(Event::new("plugin_notice", &serde_json::json!({ "text": n.text, "error": n.error })));
         }));
     }
-    tokio::spawn(drift_core::simulator::run(manager.clone(), shared.svc.plugins.clone(), settings.clone()));
+    let simulators = tokio::spawn(drift_core::simulator::run(manager.clone(), shared.svc.plugins.clone(), settings.clone()));
     tokio::spawn(background::ip_filter_refresh(net, settings));
 
     let listener = tokio::net::TcpListener::bind(args.bind).await.map_err(|e| format!("can't listen on {}: {e}", args.bind))?;
-    println!("drift-server {} listening on http://{}", drift_core::VERSION, args.bind);
+    println!("drift-server {} listening on http://{}", drift_core::VERSION, listener.local_addr().unwrap_or(args.bind));
     if fresh {
         println!("Access token (shown once here; `--show-token` prints it again): {token}");
     }
@@ -233,12 +265,31 @@ async fn run() -> Result<(), String> {
     if !args.bind.ip().is_loopback() {
         eprintln!("WARNING: listening beyond this computer over plain http. The token and your torrent list can be read on the network; put it behind a VPN or an HTTPS reverse proxy.");
     }
-    axum::serve(listener, router(shared))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    rqbit.shutdown().await;
-    Ok(())
+    let stopping = shared.stopping.clone();
+    let serve = axum::serve(listener, router(shared.clone())).with_graceful_shutdown({
+        let stopping = stopping.clone();
+        async move {
+            if let Err(e) = asked_to_stop().await {
+                eprintln!("can't listen for the signal to stop: {e}");
+                std::future::pending::<()>().await;
+            }
+            stopping.send_replace(true);
+        }
+    });
+    let mut stop = stopping.subscribe();
+    let too_long = async {
+        let _ = stop.wait_for(|s| *s).await;
+        tokio::time::sleep(REQUESTS_END).await;
+    };
+    let served = tokio::select! {
+        r = serve.into_future() => r.map_err(|e| e.to_string()),
+        () = too_long => Ok(()),
+    };
+    // First, or it would start them again.
+    simulators.abort();
+    let _ = tokio::time::timeout(SIMULATORS_END, shared.svc.plugins.stop_unwanted_simulators(&[])).await;
+    if tokio::time::timeout(ENGINE_END, rqbit.shutdown()).await.is_err() {
+        eprintln!("the torrent engine didn't stop in time");
+    }
+    served
 }

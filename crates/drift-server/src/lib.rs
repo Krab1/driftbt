@@ -48,6 +48,8 @@ pub struct Shared {
     pub guard: Mutex<GuardStatus>,
     /// Served at `/` when set (the built web UI).
     pub ui_dir: Option<PathBuf>,
+    /// Turns true when the server is about to stop: the event streams end, which would keep it running otherwise.
+    pub stopping: tokio::sync::watch::Sender<bool>,
 }
 
 type S = Arc<Shared>;
@@ -426,7 +428,9 @@ async fn events(State(s): State<S>) -> Sse<impl Stream<Item = Result<SseEvent, I
             }
         }
     });
-    let all = stream::iter(first).chain(live).map(|e| Ok::<_, Infallible>(SseEvent::default().event(e.name).data(e.data)));
+    let mut stopping = s.stopping.subscribe();
+    let stopped = async move { drop(stopping.wait_for(|s| *s).await) };
+    let all = stream::iter(first).chain(live).take_until(Box::pin(stopped)).map(|e| Ok::<_, Infallible>(SseEvent::default().event(e.name).data(e.data)));
     Sse::new(all).keep_alive(KeepAlive::default())
 }
 
@@ -466,7 +470,7 @@ mod tests {
             off_limits: drift_core::off_limits::OffLimits::new(&dir, None),
         });
         let (tx, _) = broadcast::channel(8);
-        let shared = Arc::new(Shared { svc, token: TOKEN.into(), events: tx, guard: Mutex::new(GuardStatus { state: drift_core::guard::Verdict::Off, paused: 0 }), ui_dir: None });
+        let shared = Arc::new(Shared { svc, token: TOKEN.into(), events: tx, guard: Mutex::new(GuardStatus { state: drift_core::guard::Verdict::Off, paused: 0 }), ui_dir: None, stopping: Default::default() });
         (router(shared), dir)
     }
 
