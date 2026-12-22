@@ -44,7 +44,7 @@ Both binaries are composition roots: each builds the engine, store, and search r
 
 ## IP filter
 
-`core::ipfilter` owns parsing, the immutable `RangeSet` (sorted, merged, binary-searched), and a `Subscriptions` service that fetches, validates, and stores lists. Each refresh builds a new `IpFilter` from all enabled lists and hands it to the engine through `set_ip_filter`; the engine swaps it atomically, so lookups on the connection path are lock-free reads. Persisted: the subscription list in settings, the last good downloaded copy per list in `<data>/ipfilter/`.
+`core::ipfilter` parses lists into `Ranges` (sorted, merged), `core::ipfilter_source` fetches and validates them, and `core::netctl` keeps the last good copy of each in `<data>/ipfilter/lists` and merges the enabled ones into `<data>/ipfilter/active.txt`. The engine gets that file through `set_network` (`NetworkConfig::blocklist_file`) and reads it only when its session starts, so a changed list restarts the session (D-29). The subscriptions are in the settings.
 
 Lists are untrusted input, and some are served over plain HTTP, so:
 - strict parsing, bad lines skipped and counted, never executed or interpolated anywhere;
@@ -98,6 +98,8 @@ Dependencies point one way: `commands → core → (engine trait, store trait)`;
 pub trait TorrentEngine: Send + Sync {
     async fn add(&self, req: AddRequest) -> Result<TorrentId>;     // magnet | file bytes | url; files already there: D-86
     async fn list(&self) -> Vec<TorrentStats>;                      // cheap, called by the tick
+    async fn inspect(&self, source: AddSource) -> Result<TorrentPreview>; // name and files, nothing started; a .torrent address is fetched through the proxy, at most 32 MB
+    async fn open_file(&self, id: &TorrentId, file: usize) -> Result<OpenFile>; // to read while it downloads; `core::stream` serves it to a player
     async fn details(&self, id: TorrentId) -> Result<TorrentDetails>; // files, peers, trackers
     async fn pause(&self, id: TorrentId) -> Result<()>;
     async fn resume(&self, id: TorrentId) -> Result<()>;
@@ -108,16 +110,15 @@ pub trait TorrentEngine: Send + Sync {
     async fn set_limits(&self, l: Limits) -> Result<()>;            // down/up bytes/s, 0 = unlimited
     async fn set_torrent_limits(&self, id: &TorrentId, l: Limits) -> Result<()>; // one torrent, at once and without a restart; the overall limit still applies, the slower wins
     async fn set_live_limits(&self, id: &TorrentId, l: Limits) -> Result<()>;    // running torrent only, no restart; back to set_torrent_limits' cap when it restarts (bandwidth priority)
-    async fn set_network(&self, n: NetworkConfig) -> Result<()>;    // port, bind iface, proxy, DHT on/off
+    async fn set_network(&self, n: NetworkConfig) -> Result<()>;    // port, UPnP, proxy, DHT on/off, IP list file; a change restarts the session
+    async fn network_status(&self) -> Result<NetworkStatus>;        // the port it listens on
     fn set_held(&self, held: bool);                                 // VPN guard: no lookups, no resume, adds and restores stay paused
     fn held(&self) -> bool;
     fn held_back(&self) -> Vec<TorrentId>;                          // were running, came back paused by a held start
-    async fn set_ip_filter(&self, f: Arc<IpFilter>) -> Result<()>;  // swap the active filter atomically; engine rejects blocked addrs in both directions
-    async fn stream_url(&self, id: TorrentId, file: FileIdx) -> Result<Option<Url>>;
 }
 ```
 
-**As built (M0):** `crates/drift-core/src/engine/mod.rs` is authoritative. Implemented: `add`, `list`, `details`, `pause`, `resume`, `remove`, `set_files`, `set_limits`; ids are `&TorrentId` (lowercase info-hash hex) and every method returns `Result<_, EngineError>`. `set_network`, `set_ip_filter` and `stream_url` are added with the milestone that needs them (M5-05, M5-02, M4-04). `add` is idempotent (re-adding a managed torrent returns its id, even by bare magnet). ETA is derived in the adapter from speed because librqbit's own is private.
+**As built (M0):** `crates/drift-core/src/engine/mod.rs` is authoritative; ids are `&TorrentId` (lowercase info-hash hex) and every method returns `Result<_, EngineError>`. `add` is idempotent (re-adding a managed torrent returns its id, even by bare magnet). ETA is derived in the adapter from speed because librqbit's own is private.
 
 **Adding is deferred (D-61).** The front ends call `Manager::add_later` (via `Service::add`), which returns the torrent id at once; the engine's `add` runs in a background task owned by the manager. A waiting torrent is a library entry carrying `pending` (magnet or address, chosen files, paused) plus an in-memory row, and the manager shows it in the list as "Fetching torrent info…" until the engine lists the real one. `resume_pending` picks up saved ones at start-up (desktop and headless). The bytes of a file are not saved, so an add of one that was cut off is forgotten there. The address of a waiting torrent stays in `library.json` (a private file), because it is needed to try again and can hold the key of a search source; the list and errors show only its site. Setting the category, tags, goal, priority or limits of a torrent that isn't in the list is `not_found`. `pause`/`resume`/`remove` try the engine first and fall back to the waiting row; `resume` on a failed row retries. `add` of a magnet ending in `Timeout` (nobody sent the details within `AddRequest::patience`) is not a failure: the task asks again until it is answered, and the row carries a note (D-81). IPC/HTTP `set_files` takes an optional `delete_unchecked` (`PUT /torrents/{id}/files` body `{ selected, delete_unchecked }`): the manager deletes the files that were chosen until now and are not any more, then rechecks.
 
