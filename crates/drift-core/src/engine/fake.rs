@@ -255,7 +255,8 @@ impl TorrentEngine for FakeEngine {
         if self.time_out_adds.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
             return Err(EngineError::Timeout);
         }
-        let AddSource::Magnet(m) = &req.source else {
+        // An address works too when it ends in `btih:<hash>`: what is found there.
+        let (AddSource::Magnet(m) | AddSource::Url(m)) = &req.source else {
             return Err(EngineError::InvalidInput("fake engine only accepts magnets".into()));
         };
         let hash = parse_hash(m).ok_or_else(|| EngineError::InvalidInput("bad magnet".into()))?;

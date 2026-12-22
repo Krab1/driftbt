@@ -433,9 +433,14 @@ impl Manager {
         let k = key.clone();
         let retry = self.state.lock().unwrap().adding.get(&key).map(|a| a.retry.clone()).unwrap_or_default();
         let task = tokio::spawn(async move {
-            let real = loop {
+            let (real, known) = loop {
+                // ponytail: a torrent another add brings in during this lookup counts as new; the engine would have to say.
+                let before: HashSet<TorrentId> = me.state.lock().unwrap().lib.keys().cloned().collect();
                 match me.add(req.clone(), category.clone(), tags.clone()).await {
-                    Ok(real) => break real,
+                    Ok(real) => {
+                        let known = real != k && before.contains(&real);
+                        break (real, known);
+                    }
                     // Not a failure: a rare magnet can take hours to be answered, so it is asked for afresh until it is.
                     Err(EngineError::Timeout) if matches!(req.source, AddSource::Magnet(_)) => {
                         req.patience = (req.patience * 2).min(LONGEST_LOOKUP);
@@ -466,7 +471,8 @@ impl Manager {
                 let paused = st.adding.remove(&k).is_some_and(|a| a.paused);
                 if real != k {
                     // An address got a temporary id: what was set on that row (category, tags, goal) moves to the real one.
-                    if let Some(mut m) = st.lib.remove(&k) {
+                    // A torrent that was in the list already keeps its own.
+                    if let Some(mut m) = st.lib.remove(&k).filter(|_| !known) {
                         m.pending = None;
                         st.lib.insert(real.clone(), m);
                     }
@@ -474,7 +480,7 @@ impl Manager {
                     m.pending = None;
                 }
                 me.save(&mut st);
-                paused.then(|| real.clone())
+                (paused && !known).then(|| real.clone())
             };
             if let Some(real) = pause_now {
                 let _ = me.pause(&real).await;
@@ -1303,6 +1309,42 @@ mod tests {
         until("the failure", move || mm.state.lock().unwrap().adding.values().any(|a| a.error.is_some())).await;
         let v = m.snapshot().await.unwrap();
         assert_eq!((v[0].stats.state, v[0].note.as_deref()), (TorrentState::Error, None));
+    }
+
+    /// An address whose torrent is only known once it is fetched.
+    fn address(n: u32) -> AddRequest {
+        AddRequest::new(AddSource::Url(format!("https://example.org/btih:{n:040x}")))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_address_of_a_torrent_in_the_list_changes_nothing_about_it() {
+        let (engine, m, _) = setup(0);
+        let m = Arc::new(m);
+        m.add(mag(3), Some("Linux".into()), vec!["iso".into()]).await.unwrap();
+        m.set_goal(&id(3), Some(Goal { ratio: Some(3.0), ..Default::default() }));
+        let mut again = address(3);
+        again.paused = true;
+        let temporary = m.add_later(again, Some("Other".into()), vec![]).await.unwrap();
+        let mm = m.clone();
+        until("the address to be read", move || mm.state.lock().unwrap().adding.is_empty()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        {
+            let st = m.state.lock().unwrap();
+            let meta = &st.lib[&id(3)];
+            assert_eq!((meta.category.as_deref(), meta.tags.clone(), meta.goal.is_some(), meta.user_paused), (Some("Linux"), vec!["iso".to_string()], true, false));
+            assert!(!st.lib.contains_key(&temporary));
+        }
+        assert_eq!(engine.list().await.unwrap()[0].state, TorrentState::Downloading, "nor is it paused");
+
+        // A new torrent still takes over what was set on its temporary row.
+        engine.hold_adds(true);
+        let temporary = m.add_later(address(5), Some("Docs".into()), vec![]).await.unwrap();
+        m.set_tags(&temporary, vec!["late".into()]);
+        engine.hold_adds(false);
+        let mm = m.clone();
+        until("the second address", move || mm.state.lock().unwrap().adding.is_empty()).await;
+        let st = m.state.lock().unwrap();
+        assert_eq!((st.lib[&id(5)].category.as_deref(), st.lib[&id(5)].tags.clone()), (Some("Docs"), vec!["late".to_string()]));
     }
 
     #[tokio::test(flavor = "multi_thread")]
