@@ -3,7 +3,7 @@
   import { api } from "../api";
   import { torrents, type SortKey } from "../stores/torrents.svelte";
   import { ui, errorText } from "../stores/ui.svelte";
-  import { toggleResumes } from "../listKeys";
+  import { fromControl, toggleResumes } from "../listKeys";
   import TorrentRow from "./TorrentRow.svelte";
   import Icon from "./Icon.svelte";
   import { COLUMNS, columns, type Column } from "../stores/columns.svelte";
@@ -162,6 +162,7 @@
   }
 
   function onkeydown(e: KeyboardEvent) {
+    if ((e.key === " " || e.key === "Delete") && fromControl(e.target)) return;
     if (e.key === "ArrowDown") (e.preventDefault(), select(selIndex < 0 ? 0 : selIndex + 1));
     else if (e.key === "ArrowUp") (e.preventDefault(), select(selIndex < 0 ? 0 : selIndex - 1));
     else if (e.key === "Home") (e.preventDefault(), select(0));
