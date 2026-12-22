@@ -1,4 +1,5 @@
 import { api, type Torrent } from "../api";
+import { retry } from "../retry";
 import { formatSort, matches, parseSort, visibleTorrents, type Filter, type SortKey } from "./view";
 
 /** The list's sort order is remembered in the window's own storage, like the visible columns. */
@@ -75,10 +76,13 @@ class TorrentStore {
     }
   }
 
-  /** Pulls the list once and then follows pushed snapshots. Returns the unsubscribe function. */
-  async start(): Promise<() => void> {
-    this.all = await api.list();
-    return api.onSnapshot((list) => {
+  /** Follows pushed snapshots and pulls the list once, trying again until one of the two delivers. Returns the
+   *  unsubscribe function. */
+  async start(onError: (e: unknown) => void): Promise<() => void> {
+    let loaded = false;
+    let stopped = false;
+    const off = await api.onSnapshot((list) => {
+      loaded = true;
       this.all = list;
       const d = list.reduce((s, t) => s + t.down_bps, 0);
       const u = list.reduce((s, t) => s + t.up_bps, 0);
@@ -87,6 +91,20 @@ class TorrentStore {
       const kept = this.selectedHistory;
       this.selectedHistory = sel ? { id: sel.id, samples: [...(kept?.id === sel.id ? kept.samples.slice(-119) : []), { d: sel.down_bps, u: sel.up_bps }] } : null;
     });
+    void retry(
+      async () => {
+        const list = await api.list();
+        // A snapshot that came in meanwhile is newer.
+        if (!loaded) this.all = list;
+        loaded = true;
+      },
+      onError,
+      () => loaded || stopped,
+    );
+    return () => {
+      stopped = true;
+      off();
+    };
   }
 
   async refresh() {

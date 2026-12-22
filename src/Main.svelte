@@ -26,6 +26,7 @@
   import DetailPanel from "./lib/components/DetailPanel.svelte";
   import { torrents } from "./lib/stores/torrents.svelte";
   import { ui, errorText } from "./lib/stores/ui.svelte";
+  import { retry } from "./lib/retry";
   import { applyPack } from "./lib/themepack";
 
   let topbar = $state<ReturnType<typeof TopBar>>();
@@ -39,7 +40,7 @@
   onMount(() => {
     const stops: (() => void)[] = [];
     const keep = (p: Promise<() => void>) => p.then((un) => stops.push(un)).catch((e) => ui.fail(e));
-    keep(torrents.start());
+    keep(torrents.start((e) => ui.fail(e)));
     const focusSearch = () => topbar?.focusSearch();
     window.addEventListener("drift:focus-search", focusSearch);
     // The webview's own menu (Back, Refresh, Print, Save as…) is a web-page leftover. Keep it only where it helps:
@@ -56,7 +57,9 @@
     if (api.onUpdateAvailable) keep(api.onUpdateAvailable((u) => (ui.update = u)));
     if (api.onOpenSettings) keep(api.onOpenSettings(() => (ui.settingsOpen = true)));
     keep(api.onShown(() => torrents.refresh().catch(() => {})));
-    ui.loadSettings().then(() => ui.refreshLimits()).catch((e) => ui.fail(e));
+    let gone = false;
+    stops.push(() => (gone = true));
+    void retry(() => ui.loadSettings().then(() => ui.refreshLimits()), (e) => ui.fail(e), () => gone);
     void ui.refreshSimulated();
     const simTimer = setInterval(() => ui.refreshSimulated(), 20_000);
     stops.push(() => clearInterval(simTimer));
