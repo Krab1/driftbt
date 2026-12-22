@@ -1,6 +1,8 @@
 //! App settings and the store contract. JSON file, versioned, forward-only migrations.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+use crate::jsonfile::JsonFile;
 
 use serde::{Deserialize, Serialize};
 
@@ -176,15 +178,12 @@ pub trait SettingsStore: Send + Sync {
 }
 
 pub struct JsonFileStore {
-    path: PathBuf,
-    /// The file is there but couldn't be read, so what `load` returned are stand-in values: saving them would
-    /// replace the user's real settings.
-    unreadable: std::sync::atomic::AtomicBool,
+    file: JsonFile,
 }
 
 impl JsonFileStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into(), unreadable: Default::default() }
+        Self { file: JsonFile::new(path) }
     }
 }
 
@@ -211,45 +210,21 @@ fn parse(bytes: &[u8]) -> Option<Settings> {
 
 impl SettingsStore for JsonFileStore {
     fn load(&self) -> Settings {
-        // A file that is there but can't be read this instant (a virus scanner or the installer has it) is not "no
-        // settings yet": look again before giving up, so a busy file never costs the user their settings.
-        let mut read = std::fs::read(&self.path);
-        for _ in 0..10 {
-            if !read.as_ref().is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            read = std::fs::read(&self.path);
+        let mut s = self.file.load(parse).unwrap_or_default();
+        // A hand-edited code that isn't one would make every later save fail.
+        if !crate::settings_check::language_ok(&s.language) {
+            s.language = "system".into();
         }
-        let missing = read.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-        self.unreadable.store(read.is_err() && !missing, std::sync::atomic::Ordering::Relaxed);
-        let Ok(bytes) = read else {
-            return Settings::default();
-        };
-        parse(&bytes)
-            .map(|mut s| {
-                // A hand-edited code that isn't one would make every later save fail.
-                if !crate::settings_check::language_ok(&s.language) {
-                    s.language = "system".into();
-                }
-                s
-            })
-            .unwrap_or_else(|| {
-            // Keep the unreadable file for inspection instead of silently overwriting it.
-            let _ = std::fs::rename(&self.path, bad_path(&self.path));
-            Settings::default()
-        })
+        s
     }
 
     fn save(&self, settings: &Settings) -> std::io::Result<()> {
-        if self.unreadable.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(std::io::Error::other("the settings file couldn't be read when Drift started, so it is left as it is"));
-        }
-        crate::jsonfile::write_atomic(&self.path, &serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?)
+        self.file.save(settings)
     }
 }
 
-fn bad_path(p: &Path) -> PathBuf {
+#[cfg(test)]
+fn bad_path(p: &std::path::Path) -> PathBuf {
     p.with_extension("json.bad")
 }
 

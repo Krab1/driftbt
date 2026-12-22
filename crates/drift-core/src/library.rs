@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
-use crate::jsonfile;
+use crate::jsonfile::JsonFile;
 use crate::model::{Priority, TorrentId};
 use crate::rules::Goal;
 
@@ -61,27 +61,22 @@ pub trait MetaStore: Send + Sync {
 }
 
 pub struct JsonMetaStore {
-    path: PathBuf,
+    file: JsonFile,
 }
 
 impl JsonMetaStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self { file: JsonFile::new(path) }
     }
 }
 
 impl MetaStore for JsonMetaStore {
     fn load(&self) -> Library {
-        let Ok(bytes) = std::fs::read(&self.path) else { return Library::new() };
-        serde_json::from_slice(jsonfile::strip_bom(&bytes)).unwrap_or_else(|_| {
-            // Keep the unreadable file for inspection instead of silently overwriting it.
-            let _ = std::fs::rename(&self.path, self.path.with_extension("json.bad"));
-            Library::new()
-        })
+        self.file.load_json().unwrap_or_default()
     }
 
     fn save(&self, library: &Library) -> std::io::Result<()> {
-        jsonfile::write_atomic(&self.path, &serde_json::to_vec_pretty(library).map_err(std::io::Error::other)?)
+        self.file.save(library)
     }
 }
 
@@ -136,6 +131,34 @@ mod tests {
         std::fs::write(&path, b"{ nope").unwrap();
         assert!(JsonMetaStore::new(&path).load().is_empty());
         assert!(path.with_extension("json.bad").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_library_that_is_busy_is_never_replaced_by_an_empty_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tmp("busy");
+        let path = dir.join("library.json");
+        let mine = Library::from([(TorrentId("abc".into()), TorrentMeta { position: 7, ..Default::default() })]);
+        JsonMetaStore::new(&path).save(&mine).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let hold = || std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+
+        let held = hold();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(held);
+        });
+        assert_eq!(JsonMetaStore::new(&path).load(), mine);
+        release.join().unwrap();
+
+        let store = JsonMetaStore::new(&path);
+        let held = hold();
+        assert!(store.load().is_empty());
+        drop(held);
+        assert!(store.save(&Library::new()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

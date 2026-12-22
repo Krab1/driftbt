@@ -11,7 +11,8 @@ use crate::settings::SettingsStore;
 
 pub async fn run(settings: &SharedSettings, store: &dyn SettingsStore, host: &Host, secrets: &Secrets) {
     let legacy = settings.lock().unwrap().search.clone();
-    if !legacy.archive_org && legacy.torznab.is_empty() {
+    // Without the old keys the indexers would move bare and the old list be cleared: wait for a start that can read them.
+    if (!legacy.archive_org && legacy.torznab.is_empty()) || !secrets.readable() {
         return;
     }
     let usable = |id: &str| host.list(&[]).iter().any(|p| p.id == id && p.problem.is_none());

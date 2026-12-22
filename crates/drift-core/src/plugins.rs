@@ -4,6 +4,7 @@
 //! failures in a row it is switched off until the app restarts. Plugins never touch the engine; they only
 //! answer questions (today: search).
 
+use crate::jsonfile::JsonFile;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -143,16 +144,16 @@ pub struct Manifest {
 /// What the user typed into plugin settings forms. Plain values live in `.settings.json`, secrets in
 /// `.secrets.json` (both beside the plugin folders), so a plugin update never touches them.
 struct Config {
-    path: PathBuf,
+    file: JsonFile,
     values: std::sync::Mutex<HashMap<String, Map<String, Value>>>,
     secrets: Secrets,
 }
 
 impl Config {
     fn open(dir: &Path) -> Self {
-        let path = dir.join(".settings.json");
-        let values = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(crate::jsonfile::strip_bom(&b)).ok()).unwrap_or_default();
-        Self { path, values: std::sync::Mutex::new(values), secrets: Secrets::open(dir.join(".secrets.json")) }
+        let file = JsonFile::new(dir.join(".settings.json"));
+        let values = file.load_json().unwrap_or_default();
+        Self { file, values: std::sync::Mutex::new(values), secrets: Secrets::open(dir.join(".secrets.json")) }
     }
 
     /// The saved plain values, limited to what the manifest still declares as a non-secret field. A field that
@@ -685,7 +686,7 @@ fn check(m: &Manifest, dir: &Path) -> Result<(), String> {
 
 impl Host {
     pub fn empty() -> Self {
-        Self { entries: Vec::new(), cfg: Arc::new(Config { path: PathBuf::new(), values: Default::default(), secrets: Secrets::open(PathBuf::new()) }), dir: PathBuf::new(), needs_approval: Vec::new(), sel: Default::default() }
+        Self { entries: Vec::new(), cfg: Arc::new(Config { file: JsonFile::new(PathBuf::new()), values: Default::default(), secrets: Secrets::open(PathBuf::new()) }), dir: PathBuf::new(), needs_approval: Vec::new(), sel: Default::default() }
     }
 
     /// The plugins under `<data>/plugins`, with default limits and logs in `<data>/plugin-logs`.
@@ -798,9 +799,10 @@ impl Host {
         }
         {
             let mut all = self.cfg.values.lock().unwrap();
-            all.insert(id.to_string(), values);
-            let bytes = serde_json::to_vec_pretty(&*all).map_err(|e| e.to_string())?;
-            crate::jsonfile::write_atomic(&self.cfg.path, &bytes).map_err(|_| "Couldn't save. Check that the app data folder is writable.".to_string())?;
+            let mut next = all.clone();
+            next.insert(id.to_string(), values);
+            self.cfg.file.save(&next).map_err(|_| "Couldn't save. Check that the app data folder is writable.".to_string())?;
+            *all = next;
         }
         // Rows the user removed take their secrets with them.
         let live = secret_keys(&p.manifest, &self.cfg);
@@ -1165,5 +1167,38 @@ mod tests {
         assert_eq!(out.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), ["ok", "by url"]);
         assert_eq!(out[0].info_hash.as_deref(), Some(good));
         assert_eq!(out[0].sources, ["P"]);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn busy_plugin_settings_are_never_replaced_by_empty_ones() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("drift-plugin-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("p")).unwrap();
+        std::fs::write(dir.join("p").join("plugin.json"), br#"{"id":"p","name":"P","version":"1.0.0","api":1,"kinds":["search"],"exec":["p.exe"],"settings":[{"key":"name","label":"Name","type":"text"}]}"#).unwrap();
+        std::fs::write(dir.join("p").join("p.exe"), "x").unwrap();
+        let path = dir.join(".settings.json");
+        let bytes = br#"{"p":{"name":"mine"}}"#;
+        std::fs::write(&path, bytes).unwrap();
+        let load = || Host::load(&dir, &dir.join("logs"), Limits::default());
+        let hold = || std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+
+        let held = hold();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(held);
+        });
+        assert_eq!(load().list(&[])[0].values["name"], "mine");
+        release.join().unwrap();
+
+        let held = hold();
+        let host = load();
+        drop(held);
+        let new = Map::from_iter([("name".to_string(), Value::from("other"))]);
+        assert!(host.set_values("p", new).await.is_err());
+        assert!(host.list(&[])[0].values.is_empty(), "a value that wasn't saved isn't kept either");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

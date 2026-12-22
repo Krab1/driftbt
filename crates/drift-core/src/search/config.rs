@@ -9,6 +9,8 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+use crate::jsonfile::JsonFile;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchSettings {
@@ -39,14 +41,20 @@ impl TorznabConfig {
 
 /// API keys by source id, in `secrets.json`.
 pub struct Secrets {
-    path: PathBuf,
+    file: JsonFile,
     map: Mutex<HashMap<String, String>>,
 }
 
 impl Secrets {
     pub fn open(path: PathBuf) -> Self {
-        let map = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(crate::jsonfile::strip_bom(&b)).ok()).unwrap_or_default();
-        Self { path, map: Mutex::new(map) }
+        let file = JsonFile::new(path);
+        let map = file.load_json().unwrap_or_default();
+        Self { file, map: Mutex::new(map) }
+    }
+
+    /// False when the file is there but couldn't be read: nothing is known and nothing can be saved.
+    pub fn readable(&self) -> bool {
+        self.file.readable()
     }
 
     pub fn get(&self, id: &str) -> String {
@@ -70,22 +78,28 @@ impl Secrets {
     /// An empty key removes the entry.
     pub fn set(&self, id: &str, key: &str) -> std::io::Result<()> {
         let mut m = self.map.lock().unwrap();
+        let mut next = m.clone();
         if key.is_empty() {
-            m.remove(id);
+            next.remove(id);
         } else {
-            m.insert(id.to_string(), key.to_string());
+            next.insert(id.to_string(), key.to_string());
         }
-        crate::jsonfile::write_atomic(&self.path, &serde_json::to_vec_pretty(&*m).map_err(std::io::Error::other)?)
+        // Saved first: a value the file refused must not look stored until the next start.
+        self.file.save(&next)?;
+        *m = next;
+        Ok(())
     }
 
     pub fn retain(&self, ids: &[&str]) -> std::io::Result<()> {
         let mut m = self.map.lock().unwrap();
-        let before = m.len();
-        m.retain(|k, _| ids.contains(&k.as_str()));
-        if m.len() == before {
+        let mut next = m.clone();
+        next.retain(|k, _| ids.contains(&k.as_str()));
+        if next.len() == m.len() {
             return Ok(());
         }
-        crate::jsonfile::write_atomic(&self.path, &serde_json::to_vec_pretty(&*m).map_err(std::io::Error::other)?)
+        self.file.save(&next)?;
+        *m = next;
+        Ok(())
     }
 }
 
@@ -106,6 +120,35 @@ mod tests {
         assert!(!s.has("a") && s.has("b"));
         s.retain(&[]).unwrap();
         assert!(!Secrets::open(p).has("b"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn busy_secrets_are_never_replaced_by_empty_ones() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("drift-sec-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secrets.json");
+        Secrets::open(path.clone()).set("a", "k1").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let hold = || std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+
+        let held = hold();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            drop(held);
+        });
+        assert_eq!(Secrets::open(path.clone()).get("a"), "k1");
+        release.join().unwrap();
+
+        let held = hold();
+        let s = Secrets::open(path.clone());
+        drop(held);
+        assert!(s.set("b", "k2").is_err());
+        assert!(!s.has("b"), "a value that wasn't saved isn't kept either");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         std::fs::remove_dir_all(dir).ok();
     }
 }
