@@ -90,7 +90,7 @@ pub trait TorrentEngine: Send + Sync {
     async fn set_network(&self, cfg: NetworkConfig) -> Result<()>;
     async fn network_status(&self) -> Result<NetworkStatus>;
     /// While held (the VPN guard has tripped) nothing new touches the network: a lookup of a magnet or an address is refused
-    /// with `Blocked`, one that is running ends with it, and whatever is added or restored stays paused. It does not pause
+    /// with `Blocked`, one that is running ends with it, so is `resume`, and whatever is added or restored stays paused. It does not pause
     /// what is running, and releasing resumes nothing: that is the caller's to decide.
     fn set_held(&self, held: bool);
     fn held(&self) -> bool;

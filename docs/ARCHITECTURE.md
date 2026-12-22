@@ -106,7 +106,7 @@ pub trait TorrentEngine: Send + Sync {
     async fn set_torrent_limits(&self, id: &TorrentId, l: Limits) -> Result<()>; // one torrent, at once and without a restart; the overall limit still applies, the slower wins
     async fn set_live_limits(&self, id: &TorrentId, l: Limits) -> Result<()>;    // running torrent only, no restart; back to set_torrent_limits' cap when it restarts (bandwidth priority)
     async fn set_network(&self, n: NetworkConfig) -> Result<()>;    // port, bind iface, proxy, DHT on/off
-    fn set_held(&self, held: bool);                                 // VPN guard: no lookups, adds and restores stay paused
+    fn set_held(&self, held: bool);                                 // VPN guard: no lookups, no resume, adds and restores stay paused
     fn held(&self) -> bool;
     fn held_back(&self) -> Vec<TorrentId>;                          // were running, came back paused by a held start
     async fn set_ip_filter(&self, f: Arc<IpFilter>) -> Result<()>;  // swap the active filter atomically; engine rejects blocked addrs in both directions

@@ -374,6 +374,9 @@ impl TorrentEngine for FakeEngine {
         if self.fail_resumes.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(EngineError::Backend("the engine is restarting".into()));
         }
+        if self.held() {
+            return Err(EngineError::Blocked);
+        }
         let mut g = self.inner.lock().unwrap();
         let e = g.torrents.get_mut(id).ok_or(EngineError::NotFound)?;
         // Like the real engine: resuming something that is already running is an error, so callers must check.

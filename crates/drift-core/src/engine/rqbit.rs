@@ -1982,6 +1982,9 @@ impl TorrentEngine for RqbitEngine {
         if is_astray(&h) {
             return Err(EngineError::Backend(ASTRAY.into()));
         }
+        if self.held() {
+            return Err(EngineError::Blocked);
+        }
         let session = self.session();
         if session.cancellation_token().is_cancelled() {
             // It would be lost with the session. The caller asks again.
@@ -2051,7 +2054,8 @@ impl TorrentEngine for RqbitEngine {
         let _ = session.pause(&h).await;
         let was_paused = saved.paused;
         let carry_on = async |e: EngineError| {
-            if !was_paused {
+            // The guard resumes it with the others when its hold ends.
+            if !was_paused && !self.held() {
                 let _ = session.unpause(&h).await;
             }
             Err(e)
@@ -4255,6 +4259,25 @@ mod tests {
         engine.resume(&id).await.unwrap();
         assert_eq!(state_after(&engine, &id, 30).await.0, TorrentState::Seeding);
         assert!(engine.list().await.unwrap().iter().any(|t| t.id == b && t.state == TorrentState::Paused));
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Nothing starts a torrent while the engine is held: not the user, and not a move that is refused half way.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_engine_resumes_nothing() {
+        let root = scratch("held-resume");
+        let (_, engine, id) = saved_album(&root).await;
+        std::fs::rename(root.join("dl/album/b.bin"), root.join("b.bin")).unwrap();
+        engine.set_held(true);
+        assert!(engine.relocate(&id, &root.join("done")).await.is_err());
+        assert_eq!(engine.list().await.unwrap()[0].state, TorrentState::Paused);
+        let r = engine.resume(&id).await;
+        assert!(matches!(r, Err(EngineError::Blocked)), "{r:?}");
+        assert_eq!(engine.list().await.unwrap()[0].state, TorrentState::Paused);
+        engine.set_held(false);
+        engine.resume(&id).await.unwrap();
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }
