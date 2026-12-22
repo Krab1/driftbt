@@ -196,6 +196,8 @@ pub struct Manager {
     clock: Clock,
     guard: Mutex<Guard>,
     state: Mutex<State>,
+    /// Held by the one task that works through `pending_moves`.
+    mover: tokio::sync::Mutex<()>,
 }
 
 /// While a torrent is checked, its progress counts verified bytes: all of them is not yet a finished download.
@@ -240,7 +242,7 @@ impl Manager {
     pub fn with_clock(engine: Arc<dyn TorrentEngine>, store: Arc<dyn MetaStore>, settings: SharedSettings, clock: Clock) -> Self {
         let lib = store.load();
         let state = State { lib, applied_limits: None, queued: HashSet::new(), last_tick: None, last_save: Instant::now(), dirty: false, was_incomplete: HashSet::new(), pending_moves: Vec::new(), move_notes: Default::default(), finished: Vec::new(), adding: HashMap::new(), audited: HashSet::new(), limit_failed: HashSet::new(), shares: Default::default() };
-        Self { engine, store, settings, clock, guard: Mutex::new(Guard::default()), state: Mutex::new(state) }
+        Self { engine, store, settings, clock, guard: Mutex::new(Guard::default()), state: Mutex::new(state), mover: Default::default() }
     }
 
     fn guard_tripped(&self) -> bool {
@@ -691,8 +693,10 @@ impl Manager {
         !self.state.lock().unwrap().pending_moves.is_empty()
     }
 
-    /// Moves the torrents that just finished to the `move_on_complete` folder, one after another.
+    /// Moves the torrents that just finished to the `move_on_complete` folder, one after another. Does nothing while an
+    /// earlier call is still at it: that one also takes what was added since.
     pub async fn run_pending_moves(&self) {
+        let Ok(_only_mover) = self.mover.try_lock() else { return };
         // A torrent stays in `pending_moves` until its own move starts (`relocate` marks it at once, with no await in
         // between), so `is_moving` is true for the whole batch.
         loop {
@@ -700,13 +704,14 @@ impl Manager {
                 self.state.lock().unwrap().pending_moves.clear();
                 return;
             };
-            let Some(id) = self.state.lock().unwrap().pending_moves.first().cloned() else { return };
-            {
-                // Marked as moving before it leaves the pending list, so there is no moment when it looks idle.
+            let id = {
+                // Marked as moving as it leaves the pending list, so there is no moment when it looks idle.
                 let mut st = self.state.lock().unwrap();
+                let Some(id) = st.pending_moves.first().cloned() else { return };
                 st.move_notes.insert(id.clone(), "Moving files…".into());
                 st.pending_moves.retain(|p| p != &id);
-            }
+                id
+            };
             let _ = self.relocate(&id, &dest).await; // a failure is already shown on the torrent
         }
     }
@@ -1523,6 +1528,35 @@ mod tests {
         assert!(!m.has_pending_moves());
         m.tick().await.unwrap();
         assert!(!m.has_pending_moves(), "a finished torrent is moved once, not at every tick");
+        std::fs::remove_dir_all(dest).ok();
+    }
+
+    /// The ticker asks for the waiting moves at every tick, also while one takes minutes.
+    #[tokio::test]
+    async fn finished_torrents_are_moved_one_after_another_and_each_once() {
+        let dest = std::env::temp_dir().join(format!("drift-one-mover-{}", std::process::id()));
+        let (engine, m, settings) = setup(0);
+        let m = Arc::new(m);
+        settings.lock().unwrap().move_on_complete = Some(dest.clone());
+        for n in 1..=3 {
+            m.add(mag(n), None, vec![]).await.unwrap();
+        }
+        m.tick().await.unwrap();
+        (1..=3).for_each(|n| engine.advance(&id(n), 10_000));
+        m.tick().await.unwrap();
+        engine.hold_moves(true);
+        let movers: Vec<_> = (0..4).map(|_| tokio::spawn({ let m = m.clone(); async move { m.run_pending_moves().await } })).collect();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(engine.moves_started().len(), 1, "one at a time");
+        assert!((1..=3).all(|n| m.is_moving(&id(n))), "the others are still waiting for theirs");
+        engine.hold_moves(false);
+        for t in movers {
+            t.await.unwrap();
+        }
+        let mut moved = engine.moves_started();
+        moved.sort();
+        assert_eq!(moved, [id(1), id(2), id(3)]);
+        assert!(!m.has_pending_moves());
         std::fs::remove_dir_all(dest).ok();
     }
 

@@ -17,6 +17,8 @@ pub struct FakeEngine {
     fail_adds: Mutex<Option<String>>,
     /// Test hook: this many adds end in `Timeout` first.
     time_out_adds: std::sync::atomic::AtomicUsize,
+    /// Test hook: while set, `relocate` waits (a long copy).
+    hold_moves: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -25,6 +27,7 @@ struct Inner {
     limits: Limits,
     network: NetworkConfig,
     rechecks: Vec<TorrentId>,
+    moves: Vec<TorrentId>,
     torrent_limits: BTreeMap<TorrentId, Limits>,
     live_limits: BTreeMap<TorrentId, Limits>,
 }
@@ -75,6 +78,16 @@ impl FakeEngine {
     /// Test helper: the torrents `recheck` was called for, in order.
     pub fn rechecked(&self) -> Vec<TorrentId> {
         self.inner.lock().unwrap().rechecks.clone()
+    }
+
+    /// Test helper: make `relocate` wait until released, like a copy to another drive.
+    pub fn hold_moves(&self, hold: bool) {
+        self.hold_moves.store(hold, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test helper: the torrents `relocate` was called for, in order.
+    pub fn moves_started(&self) -> Vec<TorrentId> {
+        self.inner.lock().unwrap().moves.clone()
     }
 
     /// Test helper: add `bytes` of progress to a torrent that is downloading.
@@ -354,6 +367,10 @@ impl TorrentEngine for FakeEngine {
     }
 
     async fn relocate(&self, id: &TorrentId, dest: &std::path::Path) -> Result<()> {
+        self.inner.lock().unwrap().moves.push(id.clone());
+        while self.hold_moves.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
         let mut g = self.inner.lock().unwrap();
         g.torrents.get_mut(id).ok_or(EngineError::NotFound)?.output_dir = Some(dest.to_path_buf());
         Ok(())
