@@ -16,6 +16,8 @@
   is in the file already; a new one is also taken out of the store, which would otherwise save it twice after a retry.
 - A torrent paused while its files are checked stays paused when the check ends (`torrent_state/mod.rs`). Upstream
   starts it the way it was started before the pause, so "Pause all" during the start-up checks let them seed.
+- A torrent that is resumed while its files are being checked gets peers when the check ends (`torrent_state/mod.rs`). Upstream
+  drops them with the second start, so one that was paused when the check began ran without any until it was paused again.
 - `SessionOptions::disable_udp_trackers` (`session.rs`): only http(s) trackers are used. Drift sets it with a proxy, where
   UDP would go around the proxy; upstream's `disable_trackers` drops the http(s) ones too, which do use the proxy.
 - `session.json` and a new torrent's `.torrent` file are flushed to the disk (`session_persistence/json.rs`), the list before

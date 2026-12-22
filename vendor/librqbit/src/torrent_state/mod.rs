@@ -418,6 +418,11 @@ impl ManagedTorrent {
                                     // DRIFT PATCH: a pause that came during the check (fastresume validation never
                                     // looks at the pause request) wins over how the torrent was started.
                                     let start_paused = g.paused;
+                                    // DRIFT PATCH: and so does a resume, which finds this check running and leaves its peers
+                                    // behind: one that was started paused has none.
+                                    let peer_rx = peer_rx.or_else(|| {
+                                        (!start_paused).then(|| session.make_peer_rx_managed_torrent(&t, true)).flatten()
+                                    });
                                     _start(&t, peer_rx, start_paused, session, Some(g), token)
                                 }
                                 Err(err) => {

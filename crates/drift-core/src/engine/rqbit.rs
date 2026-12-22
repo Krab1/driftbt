@@ -300,10 +300,28 @@ impl Move {
         if any { Settled::SpareLeft } else { Settled::Done }
     }
 
+    /// Deletes the folders the torrent was moved out of, if they are empty now and were made for it. The save folder of a
+    /// single file is not.
+    fn drop_old_folders(&self) {
+        let Some(name) = base64::prelude::BASE64_STANDARD.decode(&self.torrent.torrent).ok().and_then(|b| torrent_name(&b)) else { return };
+        for folder in std::iter::once(&self.torrent.output).chain(self.older.iter().map(|(f, _)| f)) {
+            let its_own = folder.file_name().is_some_and(|f| *f == *folder_name(&name)) && !led_astray(folder, || Some(name.clone()));
+            // A link would go even if its target is full.
+            let no_link = || std::fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir());
+            if its_own && no_link() && real(folder) != real(&self.to) {
+                // Refused if anything is in it.
+                let _ = std::fs::remove_dir(folder);
+            }
+        }
+    }
+
     /// For a torrent that is in the session where it belongs: nothing is left but perhaps originals to delete. Says how
     /// long to wait before trying that.
     fn torrent_is_back(mut self, file: &Path, settled: Settled) -> Option<Duration> {
         if settled == Settled::Done && (self.only_spares || self.older.is_empty()) {
+            if self.moved {
+                self.drop_old_folders();
+            }
             Self::drop_file(file);
             return None;
         }
@@ -1348,6 +1366,37 @@ fn identity() -> (librqbit::dht::Id20, String) {
     (librqbit::generate_azereus_style(*b"DR", (major % 10, minor % 10, patch / 10 % 10, patch % 10)), format!("Drift {}", env!("CARGO_PKG_VERSION")))
 }
 
+/// `socks5h`: the proxy looks up names too, so this PC's DNS never sees them. (Parsing writes the scheme in lower case.)
+fn proxy_with_names(url: &str) -> String {
+    reqwest::Url::parse(url).map_or_else(|_| url.to_string(), |u| u.to_string()).replacen("socks5://", "socks5h://", 1)
+}
+
+/// The largest .torrent file that is downloaded. One for several TB is around 10 MB.
+const LARGEST_TORRENT_FILE: usize = 32 << 20;
+
+/// Downloads a .torrent file, through the proxy if there is one. (librqbit's own download has no size limit.) No error has the
+/// address in it: it can hold the key of a search source.
+async fn fetch_torrent(url: &str, proxy: Option<&str>) -> Result<Vec<u8>> {
+    let failed = |e: reqwest::Error| backend(format!("couldn't download the torrent file: {:#}", anyhow::Error::from(e.without_url())));
+    // The address isn't passed on to where it redirects either.
+    let mut client = reqwest::Client::builder().user_agent(identity().1).referer(false);
+    if let Some(p) = proxy {
+        client = client.proxy(reqwest::Proxy::all(proxy_with_names(p)).map_err(failed)?);
+    }
+    let mut resp = client.build().map_err(failed)?.get(url).send().await.map_err(failed)?;
+    if !resp.status().is_success() {
+        return Err(backend(format!("couldn't download the torrent file: the site answered {}", resp.status())));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(failed)? {
+        bytes.extend_from_slice(&chunk);
+        if bytes.len() > LARGEST_TORRENT_FILE {
+            return Err(backend("the file at that address is too large for a torrent file"));
+        }
+    }
+    Ok(bytes)
+}
+
 fn session_options(cfg: &RqbitConfig, held: tokio::sync::watch::Receiver<bool>, held_back: HeldBack) -> SessionOptions {
     let mut opts = SessionOptions::default();
     (opts.peer_id, opts.client_name_and_version) = (Some(identity().0), Some(identity().1));
@@ -1368,10 +1417,7 @@ fn session_options(cfg: &RqbitConfig, held: tokio::sync::watch::Receiver<bool>, 
         opts.listen = Some(listen);
     }
     if let Some(url) = &cfg.proxy {
-        // `socks5h`: the proxy looks up tracker names too, so this PC's DNS never sees them. (Parsing writes the scheme in
-        // lower case.)
-        let url = reqwest::Url::parse(url).map_or_else(|_| url.clone(), |u| u.to_string()).replacen("socks5://", "socks5h://", 1);
-        opts.connect = Some(ConnectionOptions { proxy_url: Some(url), ..Default::default() });
+        opts.connect = Some(ConnectionOptions { proxy_url: Some(proxy_with_names(url)), ..Default::default() });
     }
     if let Some(file) = &cfg.blocklist_file {
         opts.blocklist_url = Some(file_url(file));
@@ -1498,7 +1544,11 @@ async fn add_back(session: &Arc<Session>, link: &Link, mv: &Move, tries: u32, he
     // One that is held where it was isn't looked at, nor are its files used.
     let mut locked = false;
     if !led_astray(folder, || torrent_name(&bytes)) {
-        fsmove::check_free(folder, &mv.absent).map_err(backend)?;
+        // An empty one is nobody's data: an add that failed after making its files leaves such a file, and would never be
+        // tried again because of it.
+        let empty = |f: &PathBuf| std::fs::metadata(folder.join(f)).is_ok_and(|m| m.is_file() && m.len() == 0);
+        let absent: Vec<PathBuf> = mv.absent.iter().filter(|f| !empty(f)).cloned().collect();
+        fsmove::check_free(folder, &absent).map_err(backend)?;
         locked = fsmove::check_readable(folder, &mv.files).is_err();
     }
     #[cfg(windows)]
@@ -1654,12 +1704,20 @@ impl RqbitEngine {
             drop(self.rebuild.read().await);
             session = self.session();
         }
-        let fut = session.add_torrent(to_add(source), Some(opts));
+        // Read after the session: a new proxy is in the settings before its session is in place.
+        let proxy = self.cfg.lock().unwrap().proxy.clone();
+        let fut = async {
+            let source = match source {
+                AddSource::Url(u) => AddSource::FileBytes(fetch_torrent(&u, proxy.as_deref()).await?),
+                s => s,
+            };
+            session.add_torrent(to_add(source), Some(opts)).await.map_err(backend)
+        };
         // A lookup runs outside the torrents that `stop` stops: without this it would go on for as long as its limit, over
         // the old connection settings. The lookup is polled first: a .torrent file needs no network and is ready at once.
         let resp = tokio::select! {
             biased;
-            r = tokio::time::timeout(limit, fut) => r.map_err(|_| EngineError::Timeout)?.map_err(backend)?,
+            r = tokio::time::timeout(limit, fut) => r.map_err(|_| EngineError::Timeout)??,
             _ = held.wait_for(|h| *h), if network => return Err(EngineError::Blocked),
             _ = session.cancellation_token().cancelled() => return Err(EngineError::Timeout),
         };
@@ -1777,6 +1835,10 @@ impl RqbitEngine {
 
     /// The note of a move that is over but for originals that are still to be deleted.
     fn spares_note(&self, id: &TorrentId) -> Option<(PathBuf, Move)> {
+        self.note(id).filter(|(_, mv)| mv.only_spares)
+    }
+
+    fn note(&self, id: &TorrentId) -> Option<(PathBuf, Move)> {
         let dir = self.persistence_dir()?;
         let file = move_file(&dir, &id.0);
         if !file.exists() {
@@ -1785,7 +1847,7 @@ impl RqbitEngine {
         let mut bytes = Vec::new();
         insist(|| std::fs::read(&file).map(|b| bytes = b)).ok()?;
         let mv: Move = serde_json::from_slice(&bytes).ok()?;
-        (mv.only_spares && mv.check(&file, &dir).is_ok()).then_some((file, mv))
+        mv.check(&file, &dir).is_ok().then_some((file, mv))
     }
 
     /// The torrent is about to be removed with its files, and originals can only be told from other files as long as their
@@ -1805,24 +1867,64 @@ impl RqbitEngine {
         Ok(())
     }
 
-    /// The torrent is about to be added with its files in `folder`: whatever is there under their names is no longer an
-    /// original to delete.
-    async fn keep_spares_in(&self, id: &TorrentId, folder: &Path) -> Result<()> {
-        let Some((_, mv)) = self.spares_note(id) else { return Ok(()) };
-        let own = real(folder);
-        if mv.spares().iter().all(|(f, _)| real(f) != own) {
-            return Ok(());
+    /// The notes on the moves of all torrents.
+    fn all_notes(&self) -> Vec<(PathBuf, Move)> {
+        let dir = self.persistence_dir().and_then(|d| std::fs::read_dir(d.join("moves")).ok());
+        let ids = dir.into_iter().flatten().flatten().filter_map(|e| Some(TorrentId(e.path().file_stem()?.to_str()?.to_string())));
+        ids.filter_map(|id| self.note(&id)).collect()
+    }
+
+    /// The torrent is about to be added with `files` in `folder`: what is there under their names is no longer an original to
+    /// delete, whichever torrent it is an original of. Written down before the add, so a crash leaves an original behind
+    /// rather than deleting a file in use; what is given back takes it back if the add fails. Refused while a move that isn't
+    /// over has one of them on either side: it deletes or renames its files without asking who else uses them.
+    async fn keep_spares_in(&self, id: &TorrentId, folder: &Path, files: impl Iterator<Item = &Path>) -> Result<Option<Kept<'_>>> {
+        if self.all_notes().is_empty() {
+            return Ok(None);
         }
-        let _alone = self.moves.lock().await;
-        let Some((file, mut mv)) = self.spares_note(id) else { return Ok(()) };
-        mv.older.retain(|(f, _)| real(f) != own);
-        if real(&mv.torrent.output) == own {
-            mv.files.clear();
+        let moving = || EngineError::Backend("this torrent is being moved".into());
+        let mut own: HashSet<PathBuf> = files.map(|f| real(&folder.join(f))).collect();
+        #[cfg(windows)]
+        own.insert(real(&sparse_storage::skipped_store(folder, &parse_hash(&id.0)?)));
+        let is_own = |dir: &Path, (f, _): &fsmove::Item| own.contains(&real(&dir.join(f)));
+        // Whether any note has one of them, or an error if that move isn't over.
+        let shared = || -> Result<bool> {
+            let mut any = false;
+            for (_, mv) in self.all_notes() {
+                let (over, new) = (mv.only_spares, mv.files.iter().any(|i| is_own(&mv.to, i)));
+                let old = mv.spares().iter().any(|(dir, items)| items.iter().any(|i| is_own(dir, i)));
+                if !over && (old || new) {
+                    return Err(moving());
+                }
+                any |= old;
+            }
+            Ok(any)
+        };
+        if !shared()? {
+            return Ok(None);
         }
-        if mv.files.is_empty() && mv.older.is_empty() {
-            return insist(|| std::fs::remove_file(&file)).map_err(backend);
+        // Another torrent's move can take hours.
+        let alone = tokio::time::timeout(Duration::from_secs(5), self.moves.clone().lock_owned()).await;
+        let alone = alone.map_err(|_| moving())?;
+        shared()?;
+        let mut kept = Kept { engine: self, id: id.clone(), notes: Vec::new(), _alone: alone };
+        for (file, mut mv) in self.all_notes() {
+            let count = |mv: &Move| mv.files.len() + mv.older.iter().map(|(_, f)| f.len()).sum::<usize>();
+            let before = count(&mv);
+            mv.files.retain(|i| !is_own(&mv.torrent.output, i));
+            mv.older.iter_mut().for_each(|(dir, items)| items.retain(|i| !is_own(dir, i)));
+            mv.older.retain(|(_, items)| !items.is_empty());
+            if count(&mv) == before {
+                continue;
+            }
+            kept.notes.push((file.clone(), std::fs::read(&file).map_err(backend)?));
+            if count(&mv) == 0 {
+                insist(|| std::fs::remove_file(&file)).map_err(backend)?;
+            } else {
+                mv.save(&file).map_err(backend)?;
+            }
         }
-        mv.save(&file).map_err(backend)
+        Ok(Some(kept))
     }
 
     fn link(&self) -> Link {
@@ -1837,6 +1939,28 @@ impl RqbitEngine {
     fn apply_limits(session: &Session, l: Limits) {
         session.ratelimits.set_download_bps(l.down_bps.and_then(NonZeroU32::new));
         session.ratelimits.set_upload_bps(l.up_bps.and_then(NonZeroU32::new));
+    }
+}
+
+/// Originals that are a new torrent's files from now on (see `keep_spares_in`). Nobody acts on the notes meanwhile.
+struct Kept<'a> {
+    engine: &'a RqbitEngine,
+    id: TorrentId,
+    /// Each note as it was.
+    notes: Vec<(PathBuf, Vec<u8>)>,
+    _alone: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for Kept<'_> {
+    fn drop(&mut self) {
+        if self.engine.handle(&self.id).is_ok() {
+            return;
+        }
+        for (file, was) in &self.notes {
+            if let Err(e) = insist(|| crate::jsonfile::write_atomic(file, was)) {
+                eprintln!("couldn't write {} again: {e}", file.display());
+            }
+        }
     }
 }
 
@@ -1989,9 +2113,10 @@ impl TorrentEngine for RqbitEngine {
         }
         let output_folder = torrent_folder(&base, &p.name, p.files.len(), req.folder_for_single);
         self.not_our_own(&output_folder, p.files.iter().map(|f| Path::new(&f.path)))?;
-        if self.handle(&p.id).is_err() {
-            self.keep_spares_in(&p.id, &output_folder).await?;
-        }
+        let _kept = match self.handle(&p.id) {
+            Err(_) => self.keep_spares_in(&p.id, &output_folder, p.files.iter().map(|f| Path::new(&f.path))).await?,
+            Ok(_) => None,
+        };
         // Reading them can take minutes, so nothing is locked meanwhile.
         let its_own = match &source {
             AddSource::FileBytes(torrent) if self.handle(&p.id).is_err() && !self.being_moved(&p.id) => {
@@ -2359,9 +2484,10 @@ impl TorrentEngine for RqbitEngine {
             }
         };
         Self::apply_limits(&session, *self.limits.lock().unwrap());
+        // First: whoever gets the new session must not find the old proxy here (see `look`).
+        *self.cfg.lock().unwrap() = new_cfg;
         *self.session.write().unwrap() = session;
         *self.link.lock().unwrap() = link;
-        *self.cfg.lock().unwrap() = new_cfg;
         *self.unfinished.lock().unwrap() = unfinished.map(|wait| Instant::now() + wait);
         Ok(())
     }
@@ -3724,6 +3850,7 @@ mod tests {
         drop(held);
         try_again_now(&next).await;
         assert!(!spare.exists());
+        assert!(!root.join("dl/album").exists() && root.join("dl").exists(), "its own folder is empty and goes, the save folder stays");
         assert_album_in(&next, &id, &root, &to).await;
         assert!(Arc::ptr_eq(&handle, &next.handle(&id).unwrap()), "the torrent was left alone");
         next.shutdown().await;
@@ -3802,7 +3929,8 @@ mod tests {
         std::fs::rename(from.join("b.bin"), to.join("b.bin")).unwrap();
         try_again_now(&engine).await;
         assert!(engine.list().await.unwrap().is_empty(), "nor is this one looked into");
-        std::fs::rename(to.join("b.bin"), root.join("b.bin")).unwrap();
+        // What an add that failed half way leaves.
+        std::fs::write(to.join("b.bin"), "").unwrap();
         try_again_now(&engine).await;
         assert_eq!(engine.list().await.unwrap().len(), 1);
         engine.shutdown().await;
@@ -3863,6 +3991,150 @@ mod tests {
             engine.shutdown().await;
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    /// An original that waits to be deleted is left alone once another torrent uses it, but not if that one wasn't added.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_original_another_torrent_uses_is_not_deleted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = scratch("spare-other");
+        let (_, engine, id) = saved_album(&root).await;
+        let (spare, note) = (root.join("dl/album/b.bin"), move_file(&root.join("state"), &id.0));
+        // Another torrent of the same name, with one file in common.
+        let content = root.join("other/album");
+        std::fs::create_dir_all(&content).unwrap();
+        std::fs::copy(&spare, content.join("b.bin")).unwrap();
+        std::fs::write(content.join("c.bin"), &payload()[7..700_007]).unwrap();
+        let other = create_torrent(&content, CreateTorrentOptions::default(), &BlockingSpawner::new(1)).await.unwrap().as_bytes().unwrap();
+        let add = || engine.add(AddRequest { output_dir: Some(root.join("dl")), ..AddRequest::new(AddSource::FileBytes(other.to_vec())) });
+
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&spare).unwrap();
+        engine.relocate(&id, &root.join("done")).await.unwrap();
+        let before = std::fs::read(&note).unwrap();
+
+        // Refused, for a file that is somebody else's: the original is still one.
+        std::fs::write(root.join("dl/album/c.bin"), "somebody's").unwrap();
+        assert!(add().await.is_err());
+        assert_eq!(std::fs::read(&note).unwrap(), before);
+        std::fs::copy(content.join("c.bin"), root.join("dl/album/c.bin")).unwrap();
+
+        // A long move of another torrent: an answer, not a wait of hours.
+        let moving = engine.moves.lock().await;
+        let r = tokio::time::timeout(Duration::from_secs(20), add()).await.expect("it waits for the move");
+        assert!(r.is_err_and(|e| e.to_string().contains("being moved")));
+        drop(moving);
+
+        // A move that isn't over (its torrent couldn't be added back, say) deletes without looking who uses the file.
+        let mut open: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        open["only_spares"] = false.into();
+        std::fs::write(&note, open.to_string()).unwrap();
+        assert!(add().await.is_err_and(|e| e.to_string().contains("being moved")));
+        std::fs::write(&note, &before).unwrap();
+
+        let b = add().await.unwrap();
+        drop(held);
+        try_again_now(&engine).await;
+        assert!(!note.exists(), "nothing is left to delete");
+        assert_eq!(std::fs::read(&spare).unwrap(), &payload()[..1_000_000]);
+        assert!(engine.list().await.unwrap().iter().any(|t| t.id == b && t.progress_bytes == 1_700_000), "and it is used");
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The folder a torrent leaves goes only if it is a real one, empty, and its own.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_old_folder_that_is_a_link_or_not_empty_stays() {
+        let root = scratch("old-folder");
+        let (_, engine, id) = saved_album(&root).await;
+        let (from, target) = (root.join("from").join("album"), root.join("target"));
+        for d in [root.join("from"), target.clone()] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(target.join("mine.txt"), "mine").unwrap();
+        let mv = |to: &str| -> Move { serde_json::from_value(serde_json::json!({ "torrent": Saved { output: from.clone(), ..engine.saved(&id).unwrap() }, "to": root.join(to), "files": [], "moved": true })).unwrap() };
+        assert!(std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&from).arg(&target).status().unwrap().success());
+        mv("x").drop_old_folders();
+        assert!(from.join("mine.txt").exists(), "a link");
+        std::fs::remove_dir(&from).unwrap();
+        std::fs::create_dir(&from).unwrap();
+        std::fs::write(from.join("mine.txt"), "mine").unwrap();
+        mv("x").drop_old_folders();
+        assert!(from.join("mine.txt").exists(), "not empty");
+        std::fs::remove_file(from.join("mine.txt")).unwrap();
+        mv("from/album").drop_old_folders();
+        assert!(from.exists(), "where it is now");
+        mv("x").drop_old_folders();
+        assert!(!from.exists());
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The address can hold the key of a search source, and its answer can be anything.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_torrent_address_has_a_size_limit_and_is_in_no_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root = scratch("address");
+        let engine = RqbitEngine::new(engine_cfg(&root, None)).await.unwrap();
+        let s = seeder(&root, None).await;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = l.local_addr().unwrap();
+        let torrent = s.torrent.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = l.accept().await {
+                let torrent = torrent.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let n = c.read(&mut buf).await.unwrap_or(0);
+                    let asked = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if asked.starts_with("GET /good") {
+                        let _ = c.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", torrent.len()).as_bytes()).await;
+                        let _ = c.write_all(&torrent).await;
+                    } else if asked.starts_with("GET /endless") {
+                        let _ = c.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").await;
+                        while c.write_all(&[b'a'; 1 << 16]).await.is_ok() {}
+                    } else if asked.starts_with("GET /cut") {
+                        let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\nConnection: close\r\n\r\nab").await;
+                    } else {
+                        let _ = c.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                    }
+                });
+            }
+        });
+        let get = |what: &str| engine.inspect(AddSource::Url(format!("http://{at}/{what}?apikey=SECRET")));
+        assert_eq!(get("good").await.unwrap().name, "seedme.bin");
+        assert!(get("endless").await.unwrap_err().to_string().contains("too large"));
+        let nobody = engine.inspect(AddSource::Url("http://127.0.0.1:9/x?apikey=SECRET".into())).await;
+        for e in [get("cut").await.unwrap_err(), get("missing").await.unwrap_err(), nobody.unwrap_err()] {
+            assert!(!format!("{:?}", crate::errors::ApiError::from(e)).contains("SECRET"));
+        }
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A resume that finds the check of a paused torrent under way: it has peers when the check ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_torrent_resumed_during_a_recheck_finds_peers() {
+        let root = scratch("resume-recheck");
+        for d in ["seed", "dl"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        let s = seeder(&root.join("seed"), None).await;
+        let engine = RqbitEngine::new(engine_cfg(&root.join("dl"), None)).await.unwrap();
+        let mut req = AddRequest::new(AddSource::FileBytes(s.torrent.clone()));
+        (req.peers, req.paused) = (vec![s.addr], true);
+        let id = engine.add(req).await.unwrap();
+        let h = engine.handle(&id).unwrap();
+        h.wait_until_initialized().await.unwrap();
+        // Something to check, so that it takes a moment.
+        std::fs::write(root.join("dl/seedme.bin"), vec![0; payload().len()]).unwrap();
+        engine.session().recheck(&h).unwrap();
+        assert_eq!(engine.list().await.unwrap()[0].state, TorrentState::Paused);
+        engine.resume(&id).await.unwrap();
+        assert_eq!(state_after(&engine, &id, 30).await.0, TorrentState::Seeding);
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Telling a copy from somebody else's file means reading both. Drift doesn't wait for that when it starts.
