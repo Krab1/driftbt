@@ -3715,6 +3715,7 @@ mod tests {
         std::fs::create_dir_all(&to).unwrap();
         std::fs::rename(from.join("a.bin"), to.join("a.bin")).unwrap();
         std::fs::write(to.join("b.bin"), "somebody's").unwrap();
+        std::fs::create_dir_all(root.join("state/moves")).unwrap();
         std::fs::write(move_file(&root.join("state"), &id.0), mv.to_string()).unwrap();
         let engine = RqbitEngine::new(cfg).await.unwrap();
         try_again_now(&engine).await;
