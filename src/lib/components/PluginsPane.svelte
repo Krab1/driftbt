@@ -173,8 +173,10 @@
       const ok = confirm(t("{name} {version} says it will {what}.\n\nPlugins run as their own programs and Drift can't restrict them. Only turn on plugins you trust.\n\nTurn it on?", { name: p.name, version: p.version, what }));
       if (!ok) return void (await load());
     }
-    const rest = s.plugins.filter((x) => x !== p.id);
-    await ui.saveSettings({ plugins: on ? [...rest, p.id] : rest });
+    await ui.saveSettings((c) => {
+      const rest = c.plugins.filter((x) => x !== p.id);
+      return { plugins: on ? [...rest, p.id] : rest };
+    });
     await load();
   }
 </script>

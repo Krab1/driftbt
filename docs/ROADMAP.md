@@ -118,6 +118,7 @@ Bugs found by the real-app run and fixed: ticker task spawned before the app sta
 | [x] FIX-02 (toggle sends resume for failed torrents too. Unit test) | "Retry" and Space on a failed row sent Pause | Both resume (retry) the torrent |
 | [x] FIX-03 (the menu is recreated for each target) | Right-clicking a second torrent left the menu acting on the first | The menu always acts on the torrent last right-clicked |
 | [x] FIX-04 (the list ignores Space and Delete pressed on a button or checkbox inside it. Unit test) | Space/Delete on a focused button in the list acted on the selected torrent | The key goes to the focused control only |
+| [x] FIX-05 (frontend only: saves run one at a time, each on top of the settings read just before writing; nested values are changed from that fresh copy. Unit tests. Still open: two clients writing within one read-write round trip; that needs a patch command in the IPC/HTTP contract) | Each settings change sent the whole, possibly stale, settings object | A change does not put back older values of other settings |
 
 ## Working agreements for agents
 - Pick the first `[ ]` task whose dependencies are done; mark `[~]` before you start.

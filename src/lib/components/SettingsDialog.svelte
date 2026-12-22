@@ -122,7 +122,8 @@
     if (!name) return void (catError = tr("Enter a category name."));
     if (s.categories.some((c) => c.name.toLowerCase() === name.toLowerCase())) return void (catError = tr("That category already exists."));
     catError = "";
-    await ui.saveSettings({ categories: [...s.categories, { name, save_path: newPath }] });
+    const added = { name, save_path: newPath };
+    await ui.saveSettings((c) => ({ categories: [...c.categories, added] }));
     newName = "";
     newPath = null;
   }
@@ -249,8 +250,8 @@
         <div class="field">
           <span>{tr("Seeding goals")}</span>
           <div class="limits">
-            <label>{tr("Stop at ratio")} <input type="number" min="0" step="0.1" inputmode="decimal" value={s.default_goal.ratio ?? ""} placeholder={tr("Never")} onchange={(e) => ui.saveSettings({ default_goal: { ...s.default_goal, ratio: ratio(e) } })} /></label>
-            <label>{tr("or after")} <input type="number" min="0" step="10" inputmode="numeric" value={s.default_goal.minutes ?? ""} placeholder={tr("Never")} onchange={(e) => ui.saveSettings({ default_goal: { ...s.default_goal, minutes: whole(e) || null } })} /> {tr("minutes")}</label>
+            <label>{tr("Stop at ratio")} <input type="number" min="0" step="0.1" inputmode="decimal" value={s.default_goal.ratio ?? ""} placeholder={tr("Never")} onchange={(e) => { const v = ratio(e); ui.saveSettings((c) => ({ default_goal: { ...c.default_goal, ratio: v } })); }} /></label>
+            <label>{tr("or after")} <input type="number" min="0" step="10" inputmode="numeric" value={s.default_goal.minutes ?? ""} placeholder={tr("Never")} onchange={(e) => { const v = whole(e) || null; ui.saveSettings((c) => ({ default_goal: { ...c.default_goal, minutes: v } })); }} /> {tr("minutes")}</label>
           </div>
           <label class="inline">{tr("Always seed for at least")} <input type="number" min="0" step="10" inputmode="numeric" value={s.min_seed_minutes || ""} placeholder="0" onchange={(e) => ui.saveSettings({ min_seed_minutes: whole(e) })} /> {tr("minutes")}</label>
           <small>{tr("Applies to every torrent without its own goal (right-click a torrent to set one). Nothing stops before the minimum, whatever the ratio.")}</small>
@@ -260,7 +261,7 @@
           <span>{tr("Categories")}</span>
           {#each s.categories as c (c.name)}
             <div class="cat"><Icon name="folder" size={14} /><span class="cn">{c.name}</span><code title={c.save_path ?? tr("Default download folder")}>{c.save_path ?? tr("Default folder")}</code>
-              <button class="btn ghost icon" aria-label={tr("Remove category {name}", { name: c.name })} onclick={() => ui.saveSettings({ categories: s.categories.filter((x) => x.name !== c.name) })}><Icon name="x" size={14} /></button>
+              <button class="btn ghost icon" aria-label={tr("Remove category {name}", { name: c.name })} onclick={() => ui.saveSettings((cur) => ({ categories: cur.categories.filter((x) => x.name !== c.name) }))}><Icon name="x" size={14} /></button>
             </div>
           {/each}
           <div class="cat add">

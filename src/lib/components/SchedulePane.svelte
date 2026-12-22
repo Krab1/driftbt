@@ -8,8 +8,18 @@
 
   const schedule = $derived(ui.settings!.schedule);
 
-  const save = (slots: ScheduleSlot[], enabled = schedule.enabled) => ui.saveSettings({ schedule: { enabled, slots } });
-  const patch = (i: number, p: Partial<ScheduleSlot>) => save(schedule.slots.map((s, j) => (j === i ? { ...s, ...p } : s)));
+  // Changes are applied to the stored schedule, not the one on screen, which lags while earlier saves run.
+  type Schedule = typeof schedule;
+  const save = (change: (cur: Schedule) => Partial<Schedule>) => ui.saveSettings((s) => ({ schedule: { ...s.schedule, ...change(s.schedule) } }));
+  const edit = (i: number, change: (slot: ScheduleSlot) => Partial<ScheduleSlot>) => save((c) => ({ slots: c.slots.map((s, j) => (j === i ? { ...s, ...change(s) } : s)) }));
+  const patch = (i: number, p: Partial<ScheduleSlot>) => edit(i, () => p);
+  /** Sets the day to the opposite of what the button showed, so a second click before the redraw doesn't undo the first. */
+  const flipDay = (i: number, day: number, shown: boolean) => edit(i, (s) => ({ days: hasDay(s.days, day) === shown ? toggleDay(s.days, day) : s.days }));
+  const remove = (i: number) => {
+    const count = schedule.slots.length;
+    // A second click before the redraw must not remove the next slot too.
+    save((c) => (c.slots.length === count ? { slots: c.slots.filter((_, j) => j !== i) } : {}));
+  };
   const kib = (e: Event) => {
     const n = Math.floor(Number((e.currentTarget as HTMLInputElement).value));
     return Number.isFinite(n) && n > 0 ? Math.min(n, MAX_KIB) : 0;
@@ -19,26 +29,26 @@
 
 <div class="field">
   <span>{t("Scheduled speed limits")}</span>
-  <label class="check"><input type="checkbox" checked={schedule.enabled} onchange={(e) => save(schedule.slots, e.currentTarget.checked)} /> {t("Use different limits at certain times")}</label>
+  <label class="check"><input type="checkbox" checked={schedule.enabled} onchange={(e) => { const enabled = e.currentTarget.checked; save(() => ({ enabled })); }} /> {t("Use different limits at certain times")}</label>
   <small>{t("While a slot is active its limits replace the ones above, even when \"Limit transfer speed\" is off. Zero means no limit in that direction.")}</small>
 
   {#each schedule.slots as s, i (i)}
     <div class="slot" role="group" aria-label={t("Slot {n}: {what}", { n: i + 1, what: describeSlot(s) })}>
       <div class="days" role="group" aria-label={t("Days")}>
         {#each DAYS as d, day (d)}
-          <button class="day" class:on={hasDay(s.days, day)} aria-pressed={hasDay(s.days, day)} aria-label={td(d)} onclick={() => patch(i, { days: toggleDay(s.days, day) })}>{td(d)[0]}</button>
+          <button class="day" class:on={hasDay(s.days, day)} aria-pressed={hasDay(s.days, day)} aria-label={td(d)} onclick={() => flipDay(i, day, hasDay(s.days, day))}>{td(d)[0]}</button>
         {/each}
       </div>
       <label>{t("From")} <input type="time" value={toTime(s.from_min)} onchange={(e) => patch(i, { from_min: time(e, s.from_min) })} /></label>
       <label>{t("to")} <input type="time" value={toTime(s.to_min)} onchange={(e) => patch(i, { to_min: time(e, s.to_min) })} /></label>
       <label>{t("Down")} <input type="number" min="0" step="50" inputmode="numeric" value={s.down_kib || ""} placeholder={t("None")} onchange={(e) => patch(i, { down_kib: kib(e) })} /> {t("KiB/s")}</label>
       <label>{t("Up")} <input type="number" min="0" step="50" inputmode="numeric" value={s.up_kib || ""} placeholder={t("None")} onchange={(e) => patch(i, { up_kib: kib(e) })} /> {t("KiB/s")}</label>
-      <button class="btn ghost icon" aria-label={t("Remove slot {n}", { n: i + 1 })} onclick={() => save(schedule.slots.filter((_, j) => j !== i))}><Icon name="x" size={14} /></button>
+      <button class="btn ghost icon" aria-label={t("Remove slot {n}", { n: i + 1 })} onclick={() => remove(i)}><Icon name="x" size={14} /></button>
       <small class="sum">{describeSlot(s)}{s.from_min > s.to_min ? t(" — runs past midnight into the next day") : ""}</small>
     </div>
   {/each}
 
-  <button class="btn add" onclick={() => save([...schedule.slots, { days: 127, from_min: 23 * 60, to_min: 7 * 60, down_kib: 0, up_kib: 0 }], true)}><Icon name="plus" />{t("Add a time slot")}</button>
+  <button class="btn add" onclick={() => save((c) => ({ enabled: true, slots: [...c.slots, { days: 127, from_min: 23 * 60, to_min: 7 * 60, down_kib: 0, up_kib: 0 }] }))}><Icon name="plus" />{t("Add a time slot")}</button>
 </div>
 
 <style>

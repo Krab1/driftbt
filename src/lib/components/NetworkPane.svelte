@@ -60,7 +60,8 @@
     let id = slug(name || source.split(/[\\/]/).pop() || "list");
     for (let n = 2; f.lists.some((l) => l.id === id); n++) id = `${slug(name || "list")}-${n}`;
     busy = "list";
-    await apply("list", { ip_filter: { enabled: true, lists: [...f.lists, { id, name: name || id, source, enabled: true }] } });
+    const added = { id, name: name || id, source, enabled: true };
+    await apply("list", (c) => ({ ip_filter: { enabled: true, lists: [...c.ip_filter.lists, added] } }));
     newName = newSource = "";
   }
 
@@ -110,9 +111,9 @@
 
   <div class="field">
     <span>{t("VPN guard")}</span>
-    <label class="check"><input type="checkbox" checked={s.vpn_guard.enabled} onchange={(e) => ui.saveSettings({ vpn_guard: { ...s.vpn_guard, enabled: e.currentTarget.checked } })} /> {t("Pause all torrents when my VPN isn't connected")}</label>
+    <label class="check"><input type="checkbox" checked={s.vpn_guard.enabled} onchange={(e) => { const v = e.currentTarget.checked; ui.saveSettings((c) => ({ vpn_guard: { ...c.vpn_guard, enabled: v } })); }} /> {t("Pause all torrents when my VPN isn't connected")}</label>
     <div class="row">
-      <select aria-label={t("VPN adapter")} value={s.vpn_guard.adapter ?? ""} onchange={(e) => ui.saveSettings({ vpn_guard: { ...s.vpn_guard, adapter: e.currentTarget.value || null } })}>
+      <select aria-label={t("VPN adapter")} value={s.vpn_guard.adapter ?? ""} onchange={(e) => { const v = e.currentTarget.value || null; ui.saveSettings((c) => ({ vpn_guard: { ...c.vpn_guard, adapter: v } })); }}>
         <option value="">{t("Choose your VPN adapter…")}</option>
         {#each adapters as a (a.name)}
           <option value={a.name}>{a.name}{a.up && a.has_ipv4 ? "" : t(" (not connected)")} — {a.description}</option>
@@ -121,7 +122,7 @@
       </select>
       <button class="btn" onclick={loadAdapters}>{t("Refresh")}</button>
     </div>
-    <label class="check"><input type="checkbox" checked={s.vpn_guard.auto_resume} onchange={(e) => ui.saveSettings({ vpn_guard: { ...s.vpn_guard, auto_resume: e.currentTarget.checked } })} /> {t("Resume what it paused when the VPN comes back")}</label>
+    <label class="check"><input type="checkbox" checked={s.vpn_guard.auto_resume} onchange={(e) => { const v = e.currentTarget.checked; ui.saveSettings((c) => ({ vpn_guard: { ...c.vpn_guard, auto_resume: v } })); }} /> {t("Resume what it paused when the VPN comes back")}</label>
     <small>
       {t("Drift can't bind to an adapter on Windows, so this is a watchdog: within a few seconds of your VPN dropping it pauses everything and holds the queue. A little traffic could leave in that gap. For a hard guarantee, use your VPN's own kill switch as well.")}
     </small>
@@ -129,12 +130,12 @@
 
   <div class="field">
     <span>{t("IP filter")}</span>
-    <label class="check"><input type="checkbox" checked={s.ip_filter.enabled} disabled={!!busy} onchange={(e) => apply("filter", { ip_filter: { ...s.ip_filter, enabled: e.currentTarget.checked } })} /> {t("Block connections to and from addresses on these lists")}</label>
+    <label class="check"><input type="checkbox" checked={s.ip_filter.enabled} disabled={!!busy} onchange={(e) => { const on = e.currentTarget.checked; apply("filter", (c) => ({ ip_filter: { ...c.ip_filter, enabled: on } })); }} /> {t("Block connections to and from addresses on these lists")}</label>
 
     {#each s.ip_filter.lists as l (l.id)}
       {@const st = filter?.lists[l.id]}
       <div class="list">
-        <input type="checkbox" aria-label="Use {l.name}" checked={l.enabled} disabled={!!busy} onchange={(e) => apply("list", { ip_filter: { ...s.ip_filter, lists: s.ip_filter.lists.map((x) => (x.id === l.id ? { ...x, enabled: e.currentTarget.checked } : x)) } })} />
+        <input type="checkbox" aria-label="Use {l.name}" checked={l.enabled} disabled={!!busy} onchange={(e) => { const on = e.currentTarget.checked; apply("list", (c) => ({ ip_filter: { ...c.ip_filter, lists: c.ip_filter.lists.map((x) => (x.id === l.id ? { ...x, enabled: on } : x)) } })); }} />
         <div class="meta">
           <div class="nm"><Icon name="file" size={14} />{l.name}</div>
           <code title={l.source}>{l.source}</code>
@@ -144,7 +145,7 @@
           </small>
           {#if st?.error}<small class="bad" role="alert">{td(st.error)}{st.updated_at ? t(" The previous copy is still in use.") : ""}</small>{/if}
         </div>
-        <button class="btn ghost icon" aria-label={t("Remove {name}", { name: l.name })} disabled={!!busy} onclick={() => apply("list", { ip_filter: { ...s.ip_filter, lists: s.ip_filter.lists.filter((x) => x.id !== l.id) } })}><Icon name="x" size={14} /></button>
+        <button class="btn ghost icon" aria-label={t("Remove {name}", { name: l.name })} disabled={!!busy} onclick={() => apply("list", (c) => ({ ip_filter: { ...c.ip_filter, lists: c.ip_filter.lists.filter((x) => x.id !== l.id) } }))}><Icon name="x" size={14} /></button>
       </div>
     {/each}
 

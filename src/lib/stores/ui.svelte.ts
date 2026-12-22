@@ -1,5 +1,6 @@
 import { api, type GuardStatus, type LimitsStatus, type Settings, type TorrentDetails } from "../api";
 import { chosenLanguage, setLanguage, t, td } from "../i18n.svelte";
+import { settingsSaver, type Patch } from "../settingsSaver";
 
 function remembered<T extends string | number | boolean>(key: string, fallback: T): T {
   try {
@@ -35,6 +36,11 @@ export interface DraftFile {
   name: string;
   bytes: number[];
 }
+
+const save = settingsSaver<Settings>(
+  () => api.getSettings(),
+  (s) => api.setSettings(s),
+);
 
 let nextToast = 1;
 
@@ -138,10 +144,10 @@ class Ui {
   settingsRev = $state(0);
 
   /** Resolves to true when the change was accepted. */
-  async saveSettings(patch: Partial<Settings>): Promise<boolean> {
+  async saveSettings(patch: Patch<Settings>): Promise<boolean> {
     if (!this.settings) return false;
     try {
-      this.settings = await api.setSettings({ ...this.settings, ...patch });
+      this.settings = await save(patch);
       void this.followLanguage();
       void this.refreshLimits();
       return true;
