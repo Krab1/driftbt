@@ -816,6 +816,8 @@ impl Manager {
         // Checking the files again is you looking at them: whatever it finds is shown as it is.
         self.forget_seen(id);
         self.with_meta(id, |m| m.files_missing = false);
+        // So is what a failed move left on it.
+        self.state.lock().unwrap().move_notes.retain(|t, n| t != id || n.starts_with("Moving"));
         self.tick().await.map(|_| ())
     }
 
@@ -2075,6 +2077,9 @@ mod tests {
         m.run_pending_moves().await;
         assert!(!m.is_moving(&a) && !m.has_pending_moves());
         assert!(m.snapshot().await.unwrap()[0].note.as_deref().unwrap().starts_with("Couldn't move"));
+        // Checking the files again is the end of that.
+        m.recheck(&a).await.unwrap();
+        assert!(m.snapshot().await.unwrap()[0].note.is_none());
         let _ = std::fs::remove_file(&file);
     }
 

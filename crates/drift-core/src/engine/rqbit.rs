@@ -1477,20 +1477,47 @@ fn torrent_name(torrent: &[u8]) -> Option<String> {
     Some(librqbit::torrent_from_bytes(torrent).ok()?.info.data.validate().ok()?.name()?.into_owned())
 }
 
+/// Checks a torrent again once its files can be read: while one was locked, its pieces counted as missing.
+// ponytail: only in memory, so after a restart or a network change before that it takes a recheck by hand. Put it in the note
+// of the move if that matters.
+fn recheck_when_readable(session: &Arc<Session>, h: &Arc<ManagedTorrent>, mv: &Move, held: tokio::sync::watch::Receiver<bool>) {
+    let (session, h, folder, files) = (Arc::downgrade(session), Arc::downgrade(h), mv.folder().to_path_buf(), Arc::new(mv.files.clone()));
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let (folder, files) = (folder.clone(), files.clone());
+            let readable = tokio::task::spawn_blocking(move || fsmove::check_readable(&folder, &files).is_ok()).await;
+            let (Some(session), Some(h)) = (session.upgrade(), h.upgrade()) else { return };
+            // Removed, moved again, or in a session that is being replaced.
+            if session.cancellation_token().is_cancelled() || session.get(TorrentIdOrHash::Hash(h.info_hash())).is_none_or(|now| !Arc::ptr_eq(&now, &h)) {
+                return;
+            }
+            // Kept until the check has started: a hold that comes now stops the torrent after it. Refused while the first check
+            // is still running.
+            let hold = held.borrow();
+            if matches!(readable, Ok(true)) && !*hold && (h.stats().finished || session.recheck(&h).is_ok()) {
+                return;
+            }
+        }
+    });
+}
+
 /// Adds the torrent of a move back where its files are; what is there is checked.
 #[cfg_attr(not(windows), allow(unused_variables))]
-async fn add_back(session: &Arc<Session>, link: &Link, mv: &Move, tries: u32, held: bool) -> Result<()> {
+async fn add_back(session: &Arc<Session>, link: &Link, mv: &Move, tries: u32, held: &tokio::sync::watch::Sender<bool>) -> Result<()> {
     let (s, folder) = (&mv.torrent, mv.folder());
     let bytes = base64::prelude::BASE64_STANDARD.decode(&s.torrent).map_err(backend)?;
     // One that is held where it was isn't looked at, nor are its files used.
+    let mut locked = false;
     if !led_astray(folder, || torrent_name(&bytes)) {
         fsmove::check_free(folder, &mv.absent).map_err(backend)?;
+        locked = fsmove::check_readable(folder, &mv.files).is_err();
     }
     #[cfg(windows)]
     link.known(&parse_hash(&s.hash)?);
     let make = || {
         let opts = AddTorrentOptions {
-            paused: s.paused || held,
+            paused: s.paused || *held.borrow(),
             overwrite: true,
             only_files: s.only_files.clone(),
             output_folder: Some(folder.to_string_lossy().into_owned()),
@@ -1503,13 +1530,16 @@ async fn add_back(session: &Arc<Session>, link: &Link, mv: &Move, tries: u32, he
     if h.output_folder() != folder {
         return Err(EngineError::Backend("the torrent was added again elsewhere meanwhile".into()));
     }
+    if locked {
+        recheck_when_readable(session, &h, mv, held.subscribe());
+    }
     Ok(())
 }
 
 /// Second half of finishing moves (the first is `Move::unfinished`): each torrent is in the session, at the folder its
 /// files are in. If something is still left to do, says how long to wait before that.
 #[cfg_attr(not(windows), allow(unused_variables))]
-async fn finish_moves(session: &Arc<Session>, link: &Link, (moves, locked): (Vec<Found>, bool), tries: u32, held: bool) -> Option<Duration> {
+async fn finish_moves(session: &Arc<Session>, link: &Link, (moves, locked): (Vec<Found>, bool), tries: u32, held: &tokio::sync::watch::Sender<bool>) -> Option<Duration> {
     let now = Some(Duration::ZERO);
     let mut left = if locked { now } else { None };
     for (file, mv, settled) in moves {
@@ -1593,7 +1623,6 @@ async fn build_session(cfg: &RqbitConfig, may_finish: bool, held: &tokio::sync::
     {
         link.set(&session);
     }
-    let held = *held.borrow();
     let unfinished = finish_moves(&session, &link, moves, ADD_TRIES, held).await;
     Ok((session, link, unfinished))
 }
@@ -1743,7 +1772,7 @@ impl RqbitEngine {
         let Ok((_no_other, found, took)) = done else { return };
         // Files that aren't done yet can mean reading the same big ones again: not all the time.
         let pause = if found.0.iter().all(|(_, _, s)| matches!(s, Ok(Settled::Done))) { Duration::ZERO } else { took * 10 };
-        let left = finish_moves(&self.session(), &self.link(), found, 1, self.held()).await;
+        let left = finish_moves(&self.session(), &self.link(), found, 1, &self.held).await;
         *self.unfinished.lock().unwrap() = left.map(|wait| Instant::now() + wait.max(pause));
     }
 
@@ -2180,6 +2209,10 @@ impl TorrentEngine for RqbitEngine {
         if let Some(f) = downloaded(&h).into_iter().find(|d| !on_share && files.iter().all(|(f, _)| f != d)) {
             return carry_on(EngineError::Backend(format!("{} is missing from {}", f.display(), from.display()))).await;
         }
+        // Before the torrent leaves the session: it would be checked when it comes back, with the file still locked.
+        if let Err(e) = fsmove::check_readable(&from, &files) {
+            return carry_on(failed(e)).await;
+        }
         let moving: HashSet<&PathBuf> = files.iter().map(|(f, _)| f).collect();
         let absent = if same { Vec::new() } else { saved.files.iter().filter(|r| !moving.contains(r)).cloned().collect() };
         let older = self.spares_note(id).map_or_else(Vec::new, |(_, mv)| mv.spares());
@@ -2229,7 +2262,7 @@ impl TorrentEngine for RqbitEngine {
             // Some files are still on the other side. `list` keeps trying to bring them back, and then the torrent.
             self.finish_later(Duration::ZERO);
         } else {
-            match (add_back(&session, &link, &mv, ADD_TRIES, self.held()).await, &file) {
+            match (add_back(&session, &link, &mv, ADD_TRIES, &self.held).await, &file) {
                 (Ok(()), Some(f)) => {
                     if let Some(wait) = mv.torrent_is_back(f, *result.as_ref().unwrap_or(&Settled::Done)) {
                         self.finish_later(wait);
@@ -3531,6 +3564,58 @@ mod tests {
         assert!(r.as_ref().is_err_and(|e| e.to_string().contains("b.bin")), "{r:?}");
         assert!(from.join("a.bin").exists() && !root.join("done/album").exists(), "nothing has moved");
         std::fs::rename(root.join("b.bin"), from.join("b.bin")).unwrap();
+        assert_album_in(&engine, &id, &root, &from).await;
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A file nobody else may even read can't be moved. The torrent is left as it was: taken out and added again, it would be
+    /// checked while the file can't be read, and its pieces would count as missing for good.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_move_refused_for_a_locked_file_loses_no_progress() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for paused in [false, true] {
+            let root = scratch(&format!("move-locked-{paused}"));
+            let (_, engine, id) = saved_album(&root).await;
+            let from = root.join("dl/album");
+            if paused {
+                engine.pause(&id).await.unwrap();
+            }
+            let before = engine.handle(&id).unwrap();
+            let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(from.join("b.bin")).unwrap();
+            let r = engine.relocate(&id, &root.join("done")).await;
+            assert!(r.as_ref().is_err_and(|e| e.to_string().contains("b.bin")), "{r:?}");
+            drop(held);
+            if paused {
+                assert_eq!(state_after(&engine, &id, 30).await.0, TorrentState::Paused);
+                engine.resume(&id).await.unwrap();
+            }
+            assert_album_in(&engine, &id, &root, &from).await;
+            assert!(Arc::ptr_eq(&before, &engine.handle(&id).unwrap()), "it never left the session");
+            engine.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// The same when the file is locked only later, as an undone move brings the torrent back: it is checked again when the
+    /// file can be read.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_torrent_added_back_with_a_locked_file_is_checked_again_when_it_is_free() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = scratch("back-locked");
+        let (_, engine, id) = saved_album(&root).await;
+        let (from, to) = (root.join("dl/album"), root.join("done/album"));
+        let torrent = engine.saved(&id).unwrap();
+        let mv = Move { files: fsmove::present(&from, &torrent.files).unwrap(), torrent, to, absent: vec![], moved: false, only_spares: false, older: vec![] };
+        engine.remove(&id, false).await.unwrap();
+        mv.save(&move_file(&root.join("state"), &id.0)).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(from.join("b.bin")).unwrap();
+        try_again_now(&engine).await;
+        let t = engine.list().await.unwrap().remove(0);
+        assert!(t.progress_bytes < t.total_bytes, "it can't be checked yet: {t:?}");
+        drop(held);
         assert_album_in(&engine, &id, &root, &from).await;
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);

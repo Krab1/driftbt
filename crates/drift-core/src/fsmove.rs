@@ -48,6 +48,18 @@ pub fn present(from: &Path, rels: &[PathBuf]) -> io::Result<Vec<Item>> {
     Ok(found)
 }
 
+/// An error if any of `files` is in `folder` but can't be read now (another program has it locked). Checking the torrent then
+/// would count its pieces as missing.
+pub fn check_readable(folder: &Path, files: &[Item]) -> io::Result<()> {
+    for (r, _) in files {
+        match File::open(folder.join(r)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io::Error::new(e.kind(), format!("{} can't be read: {e}", r.display()))),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// An error if any of `rels` is already in `to`: a move never overwrites.
 pub fn check_free(to: &Path, rels: &[PathBuf]) -> io::Result<()> {
     rels.iter().try_for_each(|r| not_there(to, r))
