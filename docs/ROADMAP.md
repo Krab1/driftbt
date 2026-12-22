@@ -197,6 +197,7 @@ Bugs found by the real-app run and fixed: ticker task spawned before the app sta
 | [x] FIX-79 | Pending pause and resume choices survive restart. |
 | [x] FIX-80 | A download between polls triggers completion actions once. A restored seed and a recheck alone do not. |
 | [x] FIX-81 | Skipped media stays out of playlists and its paths remain reserved. |
+| [x] FIX-82 | Frontend checks use Drift's Svelte config without loading the vendored web UI. Git keeps Cargo.lock in Cargo's LF format. |
 
 ## Working agreements for agents
 - Pick the first `[ ]` task whose dependencies are done; mark `[~]` before you start.

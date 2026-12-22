@@ -125,9 +125,11 @@ Checks that must pass before a change is done:
 ```powershell
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-npm run check                  # svelte-check + the architecture rules
+npm run check                  # Drift's Svelte config, architecture rules and translations
 npm test                       # frontend unit tests (Vitest)
 ```
+
+If a Windows sandbox blocks hard links in Cargo's incremental cache, run the Rust checks with `$env:CARGO_INCREMENTAL = '0'` in that PowerShell session. Normal Windows builds can keep incremental compilation enabled.
 
 For UI work without the engine, run `npm run dev` and open `http://localhost:1420/?n=1000` for a mock with 1,000 fake torrents.
 
