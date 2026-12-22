@@ -14,7 +14,8 @@
   const start = split(untrack(() => value));
   let n = $state(start.n);
   let mb = $state(start.mb);
-  let picked = $state(false);
+  // Decided at the start and kept while typing: an emptied or half-typed number must not take the box away.
+  let picked = $state(untrack(() => !PRESETS.includes(value)));
   const custom = $derived(picked || !PRESETS.includes(value));
   const id = $props.id();
 
@@ -44,7 +45,7 @@
   </select>
   {#if custom}
     <div class="own">
-      <input type="number" min="0" step="any" inputmode="decimal" placeholder={t("Unlimited")} aria-label={t("{label} custom speed", { label })} bind:value={n} onchange={() => commit()} oninput={(e) => live && commit(e.currentTarget.value)} />
+      <input type="number" min="0" step="any" inputmode="decimal" placeholder={t("Unlimited")} aria-label={t("{label} custom speed", { label })} bind:value={n} onchange={() => commit()} oninput={(e) => ((picked = true), live && commit(e.currentTarget.value))} />
       <select aria-label={t("{label} unit", { label })} bind:value={mb} onchange={() => commit()}><option value={false}>{t("KB/s")}</option><option value={true}>{t("MB/s")}</option></select>
     </div>
   {/if}

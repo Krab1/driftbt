@@ -155,6 +155,7 @@ Bugs found by the real-app run and fixed: ticker task spawned before the app sta
 | [x] FIX-38 (Space and Delete need a row the view shows. Checked in the mock) | Space/Delete acted on a selected torrent the filter hid | Nothing happens |
 | [x] FIX-40 (`dragDropEnabled: false`, so the page gets the drop. **Not tried with a real Explorer drag**) | Desktop drag and drop likely did nothing | A dropped .torrent opens the Add dialog |
 | [x] FIX-41 (snapshots are followed first; the list and the settings are retried until they arrive. Unit test of the retry; not tried against a server) | One failed request at start left the web UI dead | It recovers by itself |
+| [x] FIX-42 (checked in the mock: emptying and retyping keeps the box) | The custom speed box vanished while typing | It stays |
 
 ## Working agreements for agents
 - Pick the first `[ ]` task whose dependencies are done; mark `[~]` before you start.
