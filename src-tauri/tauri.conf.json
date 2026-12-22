@@ -16,6 +16,7 @@
         "create": false,
         "title": "Drift",
         "decorations": false,
+        "dragDropEnabled": false,
         "shadow": true,
         "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-gpu",
         "width": 1100,

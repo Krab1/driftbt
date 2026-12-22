@@ -153,6 +153,7 @@ Bugs found by the real-app run and fixed: ticker task spawned before the app sta
 | [x] FIX-36 (frontend half: the form starts from the torrent's goal, Save waits for a change, minutes are rounded. Unit test; checked in the mock. The desktop and server backends do not send the goal yet (TorrentView needs a goal field): until then neither choice is ticked) | The Seeding goal dialog hid the current goal and Save erased it | An untouched dialog can't wipe the goal; shown once the backend sends it |
 | [x] FIX-37 (the scroll offset follows the new list element. Checked in the mock, 1,000 rows) | The list could be blank after a search with no matches | Rows show |
 | [x] FIX-38 (Space and Delete need a row the view shows. Checked in the mock) | Space/Delete acted on a selected torrent the filter hid | Nothing happens |
+| [x] FIX-40 (`dragDropEnabled: false`, so the page gets the drop. **Not tried with a real Explorer drag**) | Desktop drag and drop likely did nothing | A dropped .torrent opens the Add dialog |
 
 ## Working agreements for agents
 - Pick the first `[ ]` task whose dependencies are done; mark `[~]` before you start.
