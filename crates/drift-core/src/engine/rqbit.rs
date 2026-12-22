@@ -165,6 +165,19 @@ fn led_astray(folder: &Path, name: impl FnOnce() -> Option<String>) -> bool {
     name().is_some_and(|name| old_folder_names(&name).iter().any(|n| n.has_root() && folder == drive.join(n)))
 }
 
+/// Whether `folder` is on a share that the torrent's name led to: not even looked at, because Windows signs in to it. (A folder
+/// with `..` can be on a share the user chose; that one may be looked at.)
+fn on_share_of_name(folder: &Path, name: Option<&str>) -> bool {
+    use std::path::{Component, Prefix};
+    fn share(p: &Path) -> Option<Prefix<'_>> {
+        match p.components().next() {
+            Some(Component::Prefix(p)) if !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) => Some(p.kind()),
+            _ => None,
+        }
+    }
+    share(folder).is_some_and(|s| name.is_none_or(|n| old_folder_names(n).iter().any(|n| share(n) == Some(s))))
+}
+
 /// A folder the user typed with `..` in it, written without.
 // ponytail: goes by the text alone, so off Windows a `..` after a link means the folder the link is in.
 fn without_dots(folder: &Path) -> PathBuf {
@@ -184,6 +197,11 @@ fn without_dots(folder: &Path) -> PathBuf {
 
 fn is_astray(h: &ManagedTorrent) -> bool {
     led_astray(h.output_folder(), || h.name())
+}
+
+/// Whether the torrent is held on a share its name led to (see `on_share_of_name`).
+fn held_on_share(h: &ManagedTorrent) -> bool {
+    is_astray(h) && on_share_of_name(h.output_folder(), h.name().as_deref())
 }
 
 /// Whether any of `files` in `folder` would be in `own`. That is where the torrent list and the notes on moves are, which the
@@ -1974,6 +1992,8 @@ impl TorrentEngine for RqbitEngine {
         let _same_session = self.rebuild.read().await;
         let h = self.handle(id)?;
         let (hash, folder) = (h.info_hash(), h.output_folder().to_path_buf());
+        // Deleting would open the share: what an older Drift may have written there stays.
+        let delete_files = delete_files && !held_on_share(&h);
         self.session().delete(TorrentIdOrHash::Hash(hash), delete_files).await.map_err(backend)?;
         #[cfg(windows)]
         self.link.lock().unwrap().forget(&hash);
@@ -2010,8 +2030,10 @@ impl TorrentEngine for RqbitEngine {
         // A single file that already sits in a folder of its own stays in one at the new place.
         let nested = saved.files.len() == 1 && saved.output.file_name().is_some_and(|f| *f == *folder_name(&name));
         let to = torrent_folder(&without_dots(dest), &name, saved.files.len(), nested);
+        // Its files stay where they are, unseen: at the new place it starts over.
+        let on_share = held_on_share(&h);
         // Also the same folder written another way.
-        let same = saved.output == to || std::fs::canonicalize(&saved.output).is_ok_and(|a| std::fs::canonicalize(&to).is_ok_and(|b| a == b));
+        let same = saved.output == to || !on_share && std::fs::canonicalize(&saved.output).is_ok_and(|a| std::fs::canonicalize(&to).is_ok_and(|b| a == b));
         // A held torrent whose folder turns out to be the one the user chooses: the files stay, it is added again there.
         if same && !is_astray(&h) {
             return Ok(());
@@ -2042,12 +2064,12 @@ impl TorrentEngine for RqbitEngine {
             }
         }
         let from = saved.output.clone();
-        let files = match fsmove::present(&from, &saved.files) {
+        let files = match if on_share { Ok(Vec::new()) } else { fsmove::present(&from, &saved.files) } {
             Ok(_) if same => Vec::new(),
             Ok(f) => f,
             Err(e) => return carry_on(failed(e)).await,
         };
-        if let Some(f) = downloaded(&h).into_iter().find(|d| files.iter().all(|(f, _)| f != d)) {
+        if let Some(f) = downloaded(&h).into_iter().find(|d| !on_share && files.iter().all(|(f, _)| f != d)) {
             return carry_on(EngineError::Backend(format!("{} is missing from {}", f.display(), from.display()))).await;
         }
         let mv = Move { torrent: saved, to, files, moved: false, only_spares: false };
@@ -4047,6 +4069,12 @@ mod tests {
         assert!(!astray(r"E:\dl\a\b", r"a\b"));
         assert!(!astray(r"E:\dl\..name", "..name"));
         assert!(!led_astray(Path::new(r"\\nas\media"), || None));
+        let on_share = |folder: &str, name: &str| on_share_of_name(Path::new(folder), Some(name));
+        assert!(on_share(r"\\evil\share\..\x", r"\\evil\share\..\x"));
+        assert!(on_share("//evil/share/x", "//evil/share/x"));
+        assert!(!on_share(r"\\nas\media\..\x", r"..\x"), "the user's own share: the files can be moved out");
+        assert!(!on_share(r"\\nas\media\x", r"\x"));
+        assert!(!on_share(r"E:\dl\..\x", r"..\x"));
     }
 
     /// A torrent whose folder was led astray before 0.1.58 is in the list, and nothing is done with its files until the
@@ -4089,6 +4117,37 @@ mod tests {
         assert_eq!(engine.list().await.unwrap()[0].state, TorrentState::Paused);
         engine.resume(&id).await.unwrap();
         assert_album_in(&engine, &id, &root, &root.join("done/album")).await;
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Looking at a share signs in to it, so a torrent whose name led to one is moved without a look at the old place. (There is
+    /// no such share here: had Drift looked, the move would have failed.)
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_torrent_held_on_a_share_is_moved_without_opening_the_share() {
+        const SHARE: &str = r"\\127.0.0.1\drift-no-such-share\x";
+        let root = scratch("astray-share");
+        let (cfg, engine, id) = saved_album(&root).await;
+        engine.remove(&id, false).await.unwrap();
+        let opts = CreateTorrentOptions { name: Some(SHARE), ..Default::default() };
+        let torrent = create_torrent(&root.join("dl/album"), opts, &BlockingSpawner::new(1)).await.unwrap().as_bytes().unwrap();
+        let opts = AddTorrentOptions { overwrite: true, output_folder: Some(root.join("dl/album").to_string_lossy().into_owned()), ..Default::default() };
+        let id = id_of(&engine.session().add_torrent(AddTorrent::from_bytes(torrent), Some(opts)).await.unwrap().into_handle().unwrap());
+        assert_eq!(state_after(&engine, &id, 30).await.0, TorrentState::Seeding);
+        engine.shutdown().await;
+        drop(engine);
+        let list = root.join("state/session.json");
+        let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+        saved["torrents"].as_object_mut().unwrap().values_mut().next().unwrap()["output_folder"] = SHARE.into();
+        std::fs::write(&list, saved.to_string()).unwrap();
+
+        let engine = RqbitEngine::new(cfg).await.unwrap();
+        assert_eq!(engine.list().await.unwrap()[0].error_detail.as_deref(), Some(ASTRAY));
+        engine.relocate(&id, &root.join("done")).await.unwrap();
+        let t = engine.list().await.unwrap().remove(0);
+        assert_eq!((t.state, t.progress_bytes), (TorrentState::Paused, 0), "it starts over, when the user says so");
+        assert_eq!(engine.details(&id).await.unwrap().save_path, root.join("done").join(folder_name(SHARE)).to_string_lossy());
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }
