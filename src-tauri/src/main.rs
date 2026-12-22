@@ -366,6 +366,7 @@ fn main() {
                         match e {
                             WatchEvent::Added(name) => serde_json::json!({ "added": name }),
                             WatchEvent::Invalid(name) => serde_json::json!({ "invalid": name }),
+                            WatchEvent::Taken(name) => serde_json::json!({ "taken": name }),
                         },
                     );
                 }));

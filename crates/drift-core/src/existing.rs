@@ -34,10 +34,12 @@ struct Present {
 
 /// `true` if files are there and all are the torrent's, finished or partly downloaded; `false` if there are none.
 ///
-/// Every piece they touch is read. One that doesn't match may only be unfinished: a file of it is missing or stops short in
-/// it, or a whole block is zeros. Data in unfinished pieces only passes in a file that has a right piece elsewhere.
-// ponytail: a change the user made inside a piece that also has an empty block passes for unfinished, and is downloaded over;
-// only setting such pieces aside would save it. And librqbit reads everything once more after this.
+/// Every piece they touch is read. In one that doesn't match, each file with data must itself look unfinished: it stops short
+/// there, or a whole block of it is zeros; and it must have a right piece elsewhere. That another file of the piece is missing
+/// proves nothing: this one could have been edited, and would be written over. So a set with a file missing is refused, unless
+/// the pieces next to the gap hold nothing of the others.
+// ponytail: a change the user made inside a piece in which the file also has an empty block passes for unfinished, and is
+// downloaded over; only setting such pieces aside would save it. And the engine reads everything once more after this.
 pub fn belongs(folder: &Path, files: &[Wanted], piece_len: u64, matches: impl Fn(u32, &[u8]) -> bool) -> Result<bool, Refused> {
     let taken = |f: &Wanted| Refused::Taken(f.path.clone());
     let mut there: Vec<Option<Present>> = Vec::with_capacity(files.len());
@@ -84,16 +86,11 @@ pub fn belongs(folder: &Path, files: &[Wanted], piece_len: u64, matches: impl Fn
         }
         let buf = &mut buf[..(to - from) as usize];
         buf.fill(0);
-        let mut missing = false;
-        // Files with anything but zeros in this piece.
+        // Files with anything but zeros in this piece, and whether they look unfinished in it.
         let mut with_data = Vec::new();
         for i in touched() {
-            let Some(p) = &mut there[i] else {
-                missing |= !files[i].padding;
-                continue;
-            };
-            // It stops in this piece.
-            missing |= p.len < files[i].len && (from..to).contains(&(starts[i] + p.len));
+            let Some(p) = &mut there[i] else { continue };
+            let stops_here = p.len < files[i].len && (from..to).contains(&(starts[i] + p.len));
             let (a, b) = (starts[i].max(from), (starts[i] + p.len).min(to));
             if a >= b {
                 continue;
@@ -101,12 +98,14 @@ pub fn belongs(folder: &Path, files: &[Wanted], piece_len: u64, matches: impl Fn
             let part = &mut buf[(a - from) as usize..(b - from) as usize];
             p.file.seek(SeekFrom::Start(a - starts[i])).and_then(|_| p.file.read_exact(part)).map_err(|e| Refused::Io(files[i].path.clone(), e))?;
             if part.iter().any(|&b| b != 0) {
-                with_data.push(i);
+                // Blocks count from the start of the piece.
+                let skip = ((a - from) as usize).next_multiple_of(BLOCK) - (a - from) as usize;
+                let empty_block = part.get(skip..).is_some_and(|p| p.as_chunks::<BLOCK>().0.iter().any(|b| b.iter().all(|&b| b == 0)));
+                with_data.push((i, stops_here || empty_block));
             }
         }
         let right = matches(piece as u32, buf);
-        let unfinished = missing || buf.chunks(BLOCK).any(|b| b.iter().all(|&b| b == 0));
-        for i in with_data {
+        for (i, unfinished) in with_data {
             if !right && !unfinished {
                 return Err(taken(&files[i]));
             }
@@ -161,7 +160,6 @@ mod tests {
         let yes = |name: &str, d: &[(&str, Vec<u8>)]| assert!(matches!(check(name, d), Ok(true)), "{name}");
         assert!(matches!(check("nothing", &[]), Ok(false)));
         yes("whole", &c);
-        yes("one of them", &[("big", big.clone())]);
         yes("cut short", &[("big", big[..3 * PIECE + 40_000].to_vec())]);
         yes("cut within a block", &[("big", big[..4 * PIECE - 3].to_vec())]);
         let mut holes = big.clone();
@@ -191,6 +189,11 @@ mod tests {
         other[3] ^= 0xff;
         no("small edited", &[("big", big.clone()), ("small", other.clone())], "big");
         no("small that can't be proven", &[("small", other)], "small");
+        // Like tags written at the end of a song whose neighbour is missing, or has only been started.
+        let mut tagged = big.clone();
+        *tagged.last_mut().unwrap() ^= 0xff;
+        no("edited next to a gap", &[("big", tagged.clone())], "big");
+        no("edited next to a started file", &[("big", tagged), ("small", small[..10].to_vec())], "big");
         no("something in an empty file", &[("big", big), ("none", b"x".to_vec())], "none");
     }
 

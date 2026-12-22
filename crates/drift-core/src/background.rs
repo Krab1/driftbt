@@ -16,6 +16,8 @@ use crate::watch;
 pub enum WatchEvent {
     Added(String),
     Invalid(String),
+    /// Other files are where the torrent would save its own.
+    Taken(String),
 }
 
 /// Every 5 s: `.torrent` files dropped in the watch folder are added once, then renamed.
@@ -35,6 +37,13 @@ pub async fn watch_folder(manager: Arc<Manager>, settings: SharedSettings, on_ev
                 Err(crate::engine::EngineError::InvalidInput(_)) if f.settled => {
                     let _ = watch::mark(&f.path, watch::Outcome::Invalid);
                     on_event(WatchEvent::Invalid(name));
+                }
+                // Trying again every few seconds would read those files each time.
+                Err(crate::engine::EngineError::Backend(e)) if e.contains(crate::engine::TAKEN) => {
+                    eprintln!("watch folder: {name}: {e}");
+                    if watch::mark(&f.path, watch::Outcome::Refused).is_ok() {
+                        on_event(WatchEvent::Taken(name));
+                    }
                 }
                 Err(e) => eprintln!("watch folder: {name}: {e}"),
             }
@@ -138,6 +147,27 @@ mod tests {
     use crate::guard::{Verdict, VpnGuard};
     use crate::library::MemoryMetaStore;
     use crate::settings::Settings;
+
+    #[tokio::test]
+    async fn a_watched_torrent_whose_place_is_taken_is_set_aside() {
+        let dir = std::env::temp_dir().join(format!("drift-watch-taken-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.torrent"), b"d4:infoe").unwrap();
+        let settings: SharedSettings = Arc::new(std::sync::Mutex::new(Settings { watch_dir: Some(dir.clone()), ..Default::default() }));
+        let engine = Arc::new(FakeEngine::new());
+        engine.fail_adds(Some(&format!("{}: x", crate::engine::TAKEN)));
+        let manager = Arc::new(Manager::new(engine, Arc::new(MemoryMetaStore::default()), settings.clone()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let watching = tokio::spawn(watch_folder(manager, settings, move |e| {
+            let _ = tx.send(e);
+        }));
+        let first = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await.expect("nothing was said");
+        assert_eq!(first, Some(WatchEvent::Taken("a.torrent".into())));
+        assert!(dir.join("a.torrent.refused").exists() && !dir.join("a.torrent").exists());
+        watching.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_guard_checks_at_once_when_the_app_starts() {

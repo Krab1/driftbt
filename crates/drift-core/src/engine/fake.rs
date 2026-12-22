@@ -20,6 +20,9 @@ pub struct FakeEngine {
     /// Test hook: while set, `relocate` waits (a long copy).
     hold_moves: std::sync::atomic::AtomicBool,
     held: std::sync::atomic::AtomicBool,
+    held_back: Mutex<Vec<TorrentId>>,
+    /// Test hook: while set, `resume` fails (the engine is restarting).
+    fail_resumes: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -49,6 +52,19 @@ impl FakeEngine {
     /// Test helper: make `add` wait until released, like a magnet whose details have not arrived.
     pub fn hold_adds(&self, hold: bool) {
         self.hold_adds.store(hold, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn fail_resumes(&self, fail: bool) {
+        self.fail_resumes.store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Test helper: what an engine started held looks like, with `running` the torrents that ran when it was closed.
+    pub fn start_held(&self, running: &[TorrentId]) {
+        self.set_held(true);
+        for id in running {
+            self.force_state(id, TorrentState::Paused);
+        }
+        *self.held_back.lock().unwrap() = running.to_vec();
     }
 
     /// Test helper: make `add` fail (or work again with `None`).
@@ -355,6 +371,9 @@ impl TorrentEngine for FakeEngine {
     }
 
     async fn resume(&self, id: &TorrentId) -> Result<()> {
+        if self.fail_resumes.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(EngineError::Backend("the engine is restarting".into()));
+        }
         let mut g = self.inner.lock().unwrap();
         let e = g.torrents.get_mut(id).ok_or(EngineError::NotFound)?;
         // Like the real engine: resuming something that is already running is an error, so callers must check.
@@ -432,6 +451,10 @@ impl TorrentEngine for FakeEngine {
 
     fn set_held(&self, held: bool) {
         self.held.store(held, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn held_back(&self) -> Vec<TorrentId> {
+        self.held_back.lock().unwrap().clone()
     }
 
     fn held(&self) -> bool {

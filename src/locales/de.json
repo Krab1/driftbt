@@ -509,6 +509,7 @@
   "{name} finished downloading": "{name} wurde fertig heruntergeladen",
   "Added {name} from the watch folder": "{name} aus dem überwachten Ordner hinzugefügt",
   "{name} isn't a valid torrent file, so it was set aside": "{name} ist keine gültige Torrent-Datei und wurde beiseitegelegt",
+  "{name} was set aside: other files are already where it would save": "{name} wurde beiseitegelegt: Am Speicherort liegen schon andere Dateien",
   "Only .torrent files can be dropped here.": "Hier lassen sich nur .torrent-Dateien ablegen.",
   "Drop .torrent files to add": ".torrent-Dateien zum Hinzufügen ablegen",
   "It {what}.": "Es {what}.",

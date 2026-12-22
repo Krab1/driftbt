@@ -75,7 +75,7 @@ export const tauriApi: Api = {
   onGuard: on<GuardStatus>("guard"),
   filterStatus: () => call("filter_status"),
   updateIpLists: () => call("update_ip_lists"),
-  onWatch: on<{ added?: string; invalid?: string }>("watch"),
+  onWatch: on<{ added?: string; invalid?: string; taken?: string }>("watch"),
   onPluginNotice: on<{ text: string; error: boolean }>("plugin_notice"),
   play: (id, file = null) => call("play_torrent", { id, file }),
   createPlaylist: (id) => call("create_playlist", { id }),

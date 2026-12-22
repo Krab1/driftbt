@@ -62,7 +62,7 @@
     stops.push(() => clearInterval(simTimer));
     api.guardStatus().then((g) => (ui.guard = g)).catch(() => {});
     keep(api.onGuard((g) => (ui.guard = g)));
-    keep(api.onWatch((w) => (w.added ? ui.toast(tr("Added {name} from the watch folder", { name: w.added })) : ui.toast(tr("{name} isn't a valid torrent file, so it was set aside", { name: w.invalid ?? "" }), "error"))));
+    keep(api.onWatch((w) => (w.added ? ui.toast(tr("Added {name} from the watch folder", { name: w.added })) : ui.toast(w.taken ? tr("{name} was set aside: other files are already where it would save", { name: w.taken }) : tr("{name} isn't a valid torrent file, so it was set aside", { name: w.invalid ?? "" }), "error"))));
     keep(api.onPluginNotice((n) => ui.toast(n.text, n.error ? "error" : "info")));
     // The scheduled limit can change at any minute without a setting changing.
     const limitsTimer = setInterval(() => ui.refreshLimits(), 30_000);

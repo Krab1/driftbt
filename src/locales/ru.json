@@ -523,6 +523,7 @@
   "{name} finished downloading": "{name}: загрузка завершена",
   "Added {name} from the watch folder": "Добавлено из папки наблюдения: {name}",
   "{name} isn't a valid torrent file, so it was set aside": "{name} — не торрент-файл, поэтому он отложен в сторону",
+  "{name} was set aside: other files are already where it would save": "Файл {name} отложен: там, куда сохранился бы торрент, уже лежат другие файлы",
   "Only .torrent files can be dropped here.": "Сюда можно перетаскивать только .torrent-файлы.",
   "Drop .torrent files to add": "Перетащите .torrent-файлы, чтобы добавить",
   "It {what}.": "Он {what}.",

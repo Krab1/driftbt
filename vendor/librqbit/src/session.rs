@@ -425,7 +425,7 @@ impl Default for DhtSessionConfig {
 }
 
 /// DRIFT PATCH: see SessionOptions::on_restore.
-pub type OnRestore = Arc<dyn Fn(&AddTorrent<'static>, &mut AddTorrentOptions) -> bool + Send + Sync>;
+pub type OnRestore = Arc<dyn Fn(&Id20, &AddTorrent<'static>, &mut AddTorrentOptions) -> bool + Send + Sync>;
 
 pub struct SessionOptions {
     /// DHT configuration. Set to None to disable DHT entirely.
@@ -904,9 +904,10 @@ impl Session {
                                 Some(st) => {
                                     let (id, st) = st?;
                                     let span = add_torrent_span(st.info_hash());
+                                    let info_hash = *st.info_hash();
                                     let (add_torrent, mut opts) = st.into_add_torrent()?;
                                     // DRIFT PATCH
-                                    if on_restore.as_ref().is_some_and(|f| !f(&add_torrent, &mut opts)) {
+                                    if on_restore.as_ref().is_some_and(|f| !f(&info_hash, &add_torrent, &mut opts)) {
                                         continue;
                                     }
                                     opts.preferred_id = Some(id);
@@ -1274,6 +1275,7 @@ impl Session {
         };
 
         let mut seen_peers = Vec::new();
+        let had_metadata = metadata.is_some();
 
         let (metadata, peer_rx) = {
             match metadata {
@@ -1423,8 +1425,18 @@ impl Session {
             (handle, metadata)
         };
 
+        // DRIFT PATCH: a restored torrent is saved already. Writing it again flushed two files per torrent at every start, and
+        // a power cut then could cost the .torrent file. Only a changed run state is new.
+        let saved = match self.persistence.as_ref() {
+            None => Ok(()),
+            Some(p) if restored && had_metadata => match p.get(id).await {
+                Ok(s) if s.is_paused() == opts.paused => Ok(()),
+                _ => p.update_metadata(id, &managed_torrent).await,
+            },
+            Some(p) => p.store(id, &managed_torrent).await,
+        };
         if let Some(p) = self.persistence.as_ref()
-            && let Err(e) = p.store(id, &managed_torrent).await
+            && let Err(e) = saved
         {
             // DRIFT PATCH: a torrent that came from the saved list is in it already, so failing to write the list again
             // is no reason to do without the torrent. A new one is forgotten by the store too: it keeps the entry even

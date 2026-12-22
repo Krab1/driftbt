@@ -142,7 +142,7 @@ export function createMockApi(count = 40): Api {
   const doneSubs = new Set<(c: Completed) => void>();
   const openSubs = new Set<(p: OpenPayload) => void>();
   const guardSubs = new Set<(s: import("./types").GuardStatus) => void>();
-  const watchSubs = new Set<(e: { added?: string; invalid?: string }) => void>();
+  const watchSubs = new Set<(e: { added?: string; invalid?: string; taken?: string }) => void>();
   const filterStatus = (): import("./types").FilterStatus => ({
     enabled: settings.ip_filter.enabled,
     active_ranges: settings.ip_filter.enabled ? 48213 : 0,

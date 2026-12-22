@@ -230,7 +230,7 @@ export const httpApi: Api = {
   onGuard: on<GuardStatus>("guard"),
   filterStatus: () => call("GET", "/filter"),
   updateIpLists: () => call("POST", "/filter/update"),
-  onWatch: on<{ added?: string; invalid?: string }>("watch"),
+  onWatch: on<{ added?: string; invalid?: string; taken?: string }>("watch"),
   onPluginNotice: on<{ text: string; error: boolean }>("plugin_notice"),
   play: () => Promise.reject(unavailable(t("Playing a file"))),
   createPlaylist: (id) => call("POST", `/torrents/${enc(id)}/playlist`),

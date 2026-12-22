@@ -94,4 +94,6 @@ pub trait TorrentEngine: Send + Sync {
     /// what is running, and releasing resumes nothing: that is the caller's to decide.
     fn set_held(&self, held: bool);
     fn held(&self) -> bool;
+    /// The torrents that were running when the app was closed and came back paused because the engine was started held.
+    fn held_back(&self) -> Vec<TorrentId>;
 }

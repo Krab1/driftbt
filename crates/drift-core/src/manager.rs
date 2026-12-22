@@ -243,6 +243,18 @@ impl Manager {
         let lib = store.load();
         // Told apart from "nothing ran yet": the engine may have been started held, and torrents the guard paused in an
         // earlier run are still its own to resume. The first check decides.
+        let mut lib = lib;
+        let held_back = engine.held_back();
+        for id in &held_back {
+            // As if the guard had paused them: the engine did it in its place.
+            let m = meta_mut(&mut lib, id);
+            (m.guard_paused, m.user_paused) = (true, true);
+        }
+        if !held_back.is_empty() {
+            if let Err(e) = store.save(&lib) {
+                eprintln!("library save failed: {e}");
+            }
+        }
         let guard = Guard::carried_over(engine.held(), lib.iter().filter(|(_, m)| m.guard_paused).map(|(id, _)| id.clone()).collect());
         let state = State { lib, applied_limits: None, queued: HashSet::new(), last_tick: None, last_save: Instant::now(), dirty: false, was_incomplete: HashSet::new(), pending_moves: Vec::new(), move_notes: Default::default(), finished: Vec::new(), adding: HashMap::new(), audited: HashSet::new(), limit_failed: HashSet::new(), shares: Default::default() };
         Self { engine, store, settings, clock, guard: Mutex::new(guard), state: Mutex::new(state), mover: Default::default() }
@@ -297,7 +309,6 @@ impl Manager {
         // First of all: from here on nothing new starts, and lookups end.
         self.engine.set_held(hold);
         let running = if hold { self.guarded_ids().await? } else { Vec::new() };
-        let was_tripped = self.guard_tripped();
         let action = self.guard.lock().unwrap().step(v, cfg.auto_resume, &running);
         if !action.pause.is_empty() {
             // Written down, so they run again even if the app is closed before the VPN is back.
@@ -307,14 +318,38 @@ impl Manager {
             }
             self.save(&mut st);
         }
-        let _ = self.pause_many(&action.pause).await;
-        let _ = self.resume_many(&action.resume).await;
-        if was_tripped && !hold {
-            let mut st = self.state.lock().unwrap();
-            st.lib.values_mut().for_each(|m| m.guard_paused = false);
-            self.save(&mut st);
+        let _ = self.stop_many(&action.pause).await;
+        if !hold {
+            self.let_go(cfg.auto_resume).await?;
         }
         Ok(GuardStatus { state: v, paused: self.guard.lock().unwrap().paused_count() })
+    }
+
+    /// Resumes what the guard paused (or leaves it to the user). A torrent that can't be resumed yet, because its files are
+    /// being moved or the engine is restarting, keeps its mark for the next check.
+    async fn let_go(&self, auto_resume: bool) -> Result<()> {
+        let marked: Vec<TorrentId> = self.state.lock().unwrap().lib.iter().filter(|(_, m)| m.guard_paused).map(|(id, _)| id.clone()).collect();
+        if marked.is_empty() {
+            return Ok(());
+        }
+        let states: HashMap<TorrentId, TorrentState> = self.engine.list().await?.into_iter().map(|t| (t.id, t.state)).collect();
+        let paused: Vec<TorrentId> = marked.iter().filter(|id| states.get(id) == Some(&TorrentState::Paused)).cloned().collect();
+        // Running or failed ones aren't waiting for the guard any more.
+        let settled: Vec<&TorrentId> = marked.iter().filter(|id| !auto_resume || states.get(id).is_some_and(|s| *s != TorrentState::Paused)).collect();
+        if !settled.is_empty() {
+            let mut st = self.state.lock().unwrap();
+            for id in settled {
+                if let Some(m) = st.lib.get_mut(id) {
+                    m.guard_paused = false;
+                    m.user_paused &= !auto_resume;
+                }
+            }
+            self.save(&mut st);
+        }
+        if auto_resume {
+            let _ = self.resume_many(&paused).await;
+        }
+        Ok(())
     }
 
     fn settings(&self) -> Settings {
@@ -349,7 +384,7 @@ impl Manager {
             if m.files_missing {
                 m.progress_seen = 0;
             }
-            (m.user_paused, m.files_missing) = (false, false);
+            (m.user_paused, m.files_missing, m.guard_paused) = (false, false, false);
         }
         self.save(&mut st);
     }
@@ -563,19 +598,33 @@ impl Manager {
     /// Pauses several torrents with one save, however many there are ("Pause all", the VPN guard). Every torrent is
     /// tried; the first failure is what comes back.
     pub async fn pause_many(&self, ids: &[TorrentId]) -> Result<()> {
+        {
+            // The user's word: the guard doesn't resume these.
+            let mut st = self.state.lock().unwrap();
+            for id in ids {
+                if let Some(m) = st.lib.get_mut(id) {
+                    m.guard_paused = false;
+                }
+            }
+        }
+        self.stop_many(ids).await
+    }
+
+    async fn stop_many(&self, ids: &[TorrentId]) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
         let states: HashMap<TorrentId, TorrentState> = self.engine.list().await?.into_iter().map(|t| (t.id, t.state)).collect();
         let (mut paused, mut failed) = (Vec::new(), None);
-        for id in ids {
-            // Already stopped in the engine (waiting in the queue, say), which refuses to pause it twice: the mark
-            // below is all it needs to stay stopped when a slot frees up.
-            if states.get(id) == Some(&TorrentState::Paused) {
-                paused.push(id);
-                continue;
-            }
-            match self.engine.pause(id).await {
+        // Already stopped in the engine (waiting in the queue, say), which refuses to pause it twice: the mark below is all it
+        // needs to stay stopped when a slot frees up. The others stop together: each one saves the engine's list, and the
+        // last must not keep its connections until all the saves before it are on the disk.
+        let stops = ids.iter().map(|id| {
+            let stopped = states.get(id) == Some(&TorrentState::Paused);
+            async move { (id, if stopped { Ok(()) } else { self.engine.pause(id).await }) }
+        });
+        for (id, r) in futures_util::future::join_all(stops).await {
+            match r {
                 Ok(()) => paused.push(id),
                 Err(EngineError::NotFound) => {
                     // Still waiting for its details: it is paused as soon as it exists.
@@ -663,9 +712,11 @@ impl Manager {
         if self.guard_tripped() {
             return Err(EngineError::Blocked);
         }
-        std::fs::create_dir_all(dest).map_err(|e| EngineError::Backend(e.to_string()))?;
         self.state.lock().unwrap().move_notes.insert(id.clone(), "Moving files…".into());
-        let r = self.engine.relocate(id, dest).await;
+        let r = match std::fs::create_dir_all(dest) {
+            Ok(()) => self.engine.relocate(id, dest).await,
+            Err(e) => Err(EngineError::Backend(e.to_string())),
+        };
         {
             let mut st = self.state.lock().unwrap();
             match &r {
@@ -745,7 +796,13 @@ impl Manager {
                 st.pending_moves.retain(|p| p != &id);
                 id
             };
-            let _ = self.relocate(&id, &dest).await; // a failure is already shown on the torrent
+            // A failure is already shown on the torrent. With the VPN guard holding, it waits its turn again.
+            if let Err(EngineError::Blocked) = self.relocate(&id, &dest).await {
+                let mut st = self.state.lock().unwrap();
+                st.move_notes.remove(&id);
+                st.pending_moves.insert(0, id);
+                return;
+            }
         }
     }
 
@@ -1953,6 +2010,72 @@ mod tests {
         let m = start();
         m.guard_check(&vpn("ProtonVPN", true)).await.unwrap();
         assert_eq!(states(&m.tick().await.unwrap()), [(1, Paused)]);
+    }
+
+    /// The engine was started held, but the VPN is up by the time of the first check. Nothing says "paused" but the engine.
+    #[tokio::test]
+    async fn seeds_held_back_at_the_start_run_even_if_the_vpn_is_up_at_the_first_check() {
+        use TorrentState::*;
+        for auto_resume in [true, false] {
+            let engine = Arc::new(FakeEngine::new());
+            let store: Arc<dyn MetaStore> = Arc::new(MemoryMetaStore::default());
+            let m = restarted(&engine, &store);
+            for n in 1..=3 {
+                m.add(mag(n), None, vec![]).await.unwrap();
+            }
+            engine.advance(&id(1), 1 << 30);
+            engine.advance(&id(3), 1 << 30);
+            m.tick().await.unwrap();
+            // Resumed by the user after its goal was reached.
+            m.with_meta(&id(1), |m| m.goal_reached = true);
+            m.pause(&id(3)).await.unwrap();
+            engine.start_held(&[id(1), id(2)]);
+            let m = restarted(&engine, &store);
+            m.settings.lock().unwrap().vpn_guard = guard::VpnGuard { enabled: true, adapter: Some("proton".into()), auto_resume };
+            m.guard_check(&vpn("ProtonVPN", true)).await.unwrap();
+            let want = if auto_resume { [(1, Seeding), (2, Downloading), (3, Paused)] } else { [(1, Paused), (2, Paused), (3, Paused)] };
+            assert_eq!(states(&m.tick().await.unwrap()), want);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_torrent_that_cant_be_resumed_when_the_vpn_returns_is_resumed_later() {
+        use TorrentState::*;
+        let (engine, m) = guarded("proton");
+        for n in 1..=2 {
+            m.add(mag(n), None, vec![]).await.unwrap();
+            engine.advance(&id(n), 1 << 30);
+        }
+        m.tick().await.unwrap();
+        m.guard_check(&vpn("ProtonVPN", false)).await.unwrap();
+        engine.fail_resumes(true);
+        m.guard_check(&vpn("ProtonVPN", true)).await.unwrap();
+        m.pause(&id(2)).await.unwrap(); // the user is faster
+        engine.fail_resumes(false);
+        m.guard_check(&vpn("ProtonVPN", true)).await.unwrap();
+        assert_eq!(states(&m.tick().await.unwrap()), [(1, Seeding), (2, Paused)]);
+    }
+
+    #[tokio::test]
+    async fn a_move_that_cannot_start_does_not_look_like_one_under_way() {
+        let (engine, m) = guarded("proton");
+        let file = std::env::temp_dir().join(format!("drift-not-a-folder-{}", std::process::id()));
+        std::fs::write(&file, "x").unwrap();
+        m.settings.lock().unwrap().move_on_complete = Some(file.join("done"));
+        let a = m.add(mag(1), None, vec![]).await.unwrap();
+        m.tick().await.unwrap();
+        engine.advance(&a, 1 << 30);
+        m.tick().await.unwrap();
+        // The guard holds: it waits.
+        m.guard_check(&vpn("ProtonVPN", false)).await.unwrap();
+        m.run_pending_moves().await;
+        assert!(m.has_pending_moves() && m.is_moving(&a) && m.snapshot().await.unwrap()[0].note.is_none());
+        // The folder can't be made: it failed, and says so.
+        m.guard_check(&vpn("ProtonVPN", true)).await.unwrap();
+        m.run_pending_moves().await;
+        assert!(!m.is_moving(&a) && !m.has_pending_moves());
+        assert!(m.snapshot().await.unwrap()[0].note.as_deref().unwrap().starts_with("Couldn't move"));
+        let _ = std::fs::remove_file(&file);
     }
 
     #[tokio::test(flavor = "multi_thread")]

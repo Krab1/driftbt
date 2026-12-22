@@ -41,13 +41,15 @@ pub fn scan(dir: &Path, now: SystemTime) -> Vec<Found> {
 pub enum Outcome {
     Added,
     Invalid,
+    Refused,
 }
 
-/// Renames `x.torrent` to `x.torrent.added` / `x.torrent.invalid` (numbered if that name is taken).
+/// Renames `x.torrent` to `x.torrent.added` / `.invalid` / `.refused` (numbered if that name is taken).
 pub fn mark(path: &Path, outcome: Outcome) -> std::io::Result<PathBuf> {
     let suffix = match outcome {
         Outcome::Added => "added",
         Outcome::Invalid => "invalid",
+        Outcome::Refused => "refused",
     };
     let base = format!("{}.{suffix}", path.display());
     let mut target = PathBuf::from(&base);

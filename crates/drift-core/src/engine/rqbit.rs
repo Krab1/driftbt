@@ -82,7 +82,11 @@ pub struct RqbitEngine {
     /// What was in the IP list the session loaded. The list keeps its file name when it changes, and is only read at start.
     filter: Mutex<Option<[u8; 32]>>,
     held: tokio::sync::watch::Sender<bool>,
+    held_back: Vec<TorrentId>,
 }
+
+/// Torrents a session brought back paused only because of the hold.
+type HeldBack = Arc<Mutex<Vec<TorrentId>>>;
 
 /// `None` without a list, or when it can't be read right now.
 fn filter_print(cfg: &RqbitConfig) -> Option<[u8; 32]> {
@@ -1296,7 +1300,7 @@ fn identity() -> (librqbit::dht::Id20, String) {
     (librqbit::generate_azereus_style(*b"DR", (major % 10, minor % 10, patch / 10 % 10, patch % 10)), format!("Drift {}", env!("CARGO_PKG_VERSION")))
 }
 
-fn session_options(cfg: &RqbitConfig) -> SessionOptions {
+fn session_options(cfg: &RqbitConfig, held: tokio::sync::watch::Receiver<bool>, held_back: HeldBack) -> SessionOptions {
     let mut opts = SessionOptions::default();
     (opts.peer_id, opts.client_name_and_version) = (Some(identity().0), Some(identity().1));
     let proxied = cfg.proxy.is_some();
@@ -1328,8 +1332,12 @@ fn session_options(cfg: &RqbitConfig) -> SessionOptions {
         opts.persistence = Some(SessionPersistenceConfig::Json { folder: Some(dir.clone()) });
         opts.fastresume = true;
     }
-    let held = cfg.held;
-    opts.on_restore = Some(Arc::new(move |torrent, opts| {
+    opts.on_restore = Some(Arc::new(move |hash, torrent, opts| {
+        // Looked at for each torrent: the hold can end while the session is being built.
+        let held = *held.borrow();
+        if held && !opts.paused {
+            held_back.lock().unwrap().push(TorrentId(hash.as_string()));
+        }
         let name = || match torrent {
             AddTorrent::TorrentFileBytes(b) => librqbit::torrent_from_bytes(b).ok().and_then(|t| Some(t.info.data.validate().ok()?.name()?.into_owned())),
             AddTorrent::Url(_) => None,
@@ -1481,7 +1489,7 @@ const ADD_TRIES: u32 = 4;
 
 /// With how long to wait before finishing the moves that are left, if any (see `RqbitEngine::unfinished`).
 /// Without `may_finish` a move is under way right now: its torrent is in no session, and it adds that to the new one itself.
-async fn build_session(cfg: &RqbitConfig, may_finish: bool) -> Result<(Arc<Session>, Link, Option<Duration>)> {
+async fn build_session(cfg: &RqbitConfig, may_finish: bool, held: &tokio::sync::watch::Sender<bool>, held_back: HeldBack) -> Result<(Arc<Session>, Link, Option<Duration>)> {
     // Before the session looks at any file.
     let moves = match &cfg.persistence_dir {
         Some(dir) if may_finish => {
@@ -1493,7 +1501,7 @@ async fn build_session(cfg: &RqbitConfig, may_finish: bool) -> Result<(Arc<Sessi
         None => Default::default(),
     };
     #[allow(unused_mut)]
-    let mut opts = session_options(cfg);
+    let mut opts = session_options(cfg, held.subscribe(), held_back);
     #[cfg(windows)]
     let link = sparse_storage::SessionLink::default();
     #[cfg(not(windows))]
@@ -1515,7 +1523,8 @@ async fn build_session(cfg: &RqbitConfig, may_finish: bool) -> Result<(Arc<Sessi
     {
         link.set(&session);
     }
-    let unfinished = finish_moves(&session, &link, moves, ADD_TRIES, cfg.held).await;
+    let held = *held.borrow();
+    let unfinished = finish_moves(&session, &link, moves, ADD_TRIES, held).await;
     Ok((session, link, unfinished))
 }
 
@@ -1523,9 +1532,12 @@ impl RqbitEngine {
     pub async fn new(cfg: RqbitConfig) -> Result<Self> {
         // Taken before the session reads the file: a change in between is then loaded next time, not missed.
         let filter = filter_print(&cfg);
-        let (session, link, unfinished) = build_session(&cfg, true).await?;
+        let (held, held_back) = (tokio::sync::watch::Sender::new(cfg.held), HeldBack::default());
+        let (session, link, unfinished) = build_session(&cfg, true, &held, held_back.clone()).await?;
+        let held_back = std::mem::take(&mut *held_back.lock().unwrap());
         Ok(Self {
-            held: tokio::sync::watch::Sender::new(cfg.held),
+            held,
+            held_back,
             filter: Mutex::new(filter),
             session: RwLock::new(session),
             link: Mutex::new(link),
@@ -1945,7 +1957,12 @@ impl TorrentEngine for RqbitEngine {
         if is_astray(&h) {
             return Err(EngineError::Backend(ASTRAY.into()));
         }
-        self.session().unpause(&h).await.map_err(backend)
+        let session = self.session();
+        if session.cancellation_token().is_cancelled() {
+            // It would be lost with the session. The caller asks again.
+            return Err(EngineError::Backend("the engine is restarting for a network change".into()));
+        }
+        session.unpause(&h).await.map_err(backend)
     }
 
     async fn remove(&self, id: &TorrentId, delete_files: bool) -> Result<()> {
@@ -2136,7 +2153,7 @@ impl TorrentEngine for RqbitEngine {
     async fn set_network(&self, n: NetworkConfig) -> Result<()> {
         let _alone = self.rebuild.write().await;
         let no_move = self.moves.try_lock();
-        let old_cfg = RqbitConfig { held: self.held(), ..self.cfg.lock().unwrap().clone() };
+        let old_cfg = self.cfg.lock().unwrap().clone();
         let mut new_cfg = old_cfg.clone();
         new_cfg.listen = n.listen_port.map(|p| SocketAddr::from((Ipv6Addr::UNSPECIFIED, p)));
         new_cfg.dht = n.dht;
@@ -2158,12 +2175,12 @@ impl TorrentEngine for RqbitEngine {
         // The old session must release its port and state files before a new one can take them over.
         self.session().stop().await;
         *self.filter.lock().unwrap() = filter;
-        let (session, link, unfinished) = match build_session(&new_cfg, no_move.is_ok()).await {
+        let (session, link, unfinished) = match build_session(&new_cfg, no_move.is_ok(), &self.held, Default::default()).await {
             Ok(s) => s,
             Err(e) => {
                 // Put the previous settings back so the app isn't left without an engine.
                 *self.filter.lock().unwrap() = filter_print(&old_cfg);
-                let (restored, link, unfinished) = build_session(&old_cfg, no_move.is_ok()).await?;
+                let (restored, link, unfinished) = build_session(&old_cfg, no_move.is_ok(), &self.held, Default::default()).await?;
                 Self::apply_limits(&restored, *self.limits.lock().unwrap());
                 *self.session.write().unwrap() = restored;
                 *self.link.lock().unwrap() = link;
@@ -2185,6 +2202,10 @@ impl TorrentEngine for RqbitEngine {
 
     fn set_held(&self, held: bool) {
         self.held.send_if_modified(|h| std::mem::replace(h, held) != held);
+    }
+
+    fn held_back(&self) -> Vec<TorrentId> {
+        self.held_back.clone()
     }
 
     fn held(&self) -> bool {
@@ -2434,6 +2455,24 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    /// Neither the list nor the .torrent files are written again at a start that changes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_start_does_not_write_the_saved_torrents_again() {
+        let root = scratch("quiet-start");
+        let (cfg, engine, id) = saved_album(&root).await;
+        engine.shutdown().await;
+        drop(engine);
+        let files = [root.join("state/session.json"), root.join(format!("state/{}.torrent", id.0))];
+        let written = || files.each_ref().map(|f| std::fs::metadata(f).unwrap().modified().unwrap());
+        let before = written();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let engine = RqbitEngine::new(cfg).await.unwrap();
+        assert_eq!(state_after(&engine, &id, 30).await.0, TorrentState::Seeding);
+        assert_eq!(written(), before);
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Starting up must not touch the files of the torrents it restores (that made the window wait for thousands of file
@@ -3816,13 +3855,14 @@ mod tests {
 
     #[test]
     fn a_proxy_switches_off_everything_that_would_go_around_it() {
-        let direct = session_options(&RqbitConfig::default());
+        let options = |cfg: &RqbitConfig| session_options(cfg, tokio::sync::watch::Sender::new(false).subscribe(), Default::default());
+        let direct = options(&RqbitConfig::default());
         assert!(!direct.disable_udp_trackers && !direct.disable_local_service_discovery && direct.dht.is_some() && direct.listen.is_some());
-        let proxied = session_options(&RqbitConfig { proxy: Some("socks5://u:p@127.0.0.1:1080".into()), ..Default::default() });
+        let proxied = options(&RqbitConfig { proxy: Some("socks5://u:p@127.0.0.1:1080".into()), ..Default::default() });
         assert!(proxied.disable_udp_trackers && proxied.disable_local_service_discovery && proxied.dht.is_none() && proxied.listen.is_none());
         assert!(!proxied.disable_trackers, "http trackers do go through the proxy");
         assert_eq!(proxied.connect.unwrap().proxy_url.as_deref(), Some("socks5h://u:p@127.0.0.1:1080"));
-        let upper = session_options(&RqbitConfig { proxy: Some("SOCKS5://127.0.0.1:1080".into()), ..Default::default() });
+        let upper = options(&RqbitConfig { proxy: Some("SOCKS5://127.0.0.1:1080".into()), ..Default::default() });
         assert_eq!(upper.connect.unwrap().proxy_url.as_deref(), Some("socks5h://127.0.0.1:1080"));
     }
 
@@ -4097,6 +4137,7 @@ mod tests {
         drop(engine);
 
         let engine = RqbitEngine::new(RqbitConfig { held: true, ..cfg }).await.unwrap();
+        assert_eq!(engine.held_back(), std::slice::from_ref(&id));
         for _ in 0..20 {
             assert_eq!(engine.list().await.unwrap().iter().map(|t| t.state).collect::<Vec<_>>(), [TorrentState::Paused]);
             tokio::time::sleep(Duration::from_millis(50)).await;

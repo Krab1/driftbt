@@ -516,6 +516,7 @@
   "{name} finished downloading": "{name} ha terminado de descargarse",
   "Added {name} from the watch folder": "Se añadió {name} desde la carpeta vigilada",
   "{name} isn't a valid torrent file, so it was set aside": "{name} no es un archivo torrent válido, así que se apartó",
+  "{name} was set aside: other files are already where it would save": "{name} se ha apartado: ya hay otros archivos donde se guardaría",
   "Only .torrent files can be dropped here.": "Aquí solo se pueden soltar archivos .torrent.",
   "Drop .torrent files to add": "Suelta archivos .torrent para añadirlos",
   "It {what}.": "Plugin que {what}.",

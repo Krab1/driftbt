@@ -22,6 +22,8 @@
   it is renamed over the old one: after a power cut upstream can leave an empty list, which stops the next start.
 - `SessionOptions::on_restore` (`session.rs`): Drift is asked about every saved torrent before it is added back, to restore it
   paused while the VPN guard holds everything, or when its folder was chosen by its own name (`led_astray`). Upstream starts what was running before anybody can say otherwise.
+- A restored torrent is not written to the store again, only its run state if that changed (`session.rs`,
+  `SerializedTorrent::is_paused`): two flushed files per torrent at every start, and a `.torrent` file open to a power cut.
 - `sha1()` (`lib.rs`) is public: Drift checks files that are there already before a torrent may use them
   (`core::existing`), without a second SHA-1 library.
 

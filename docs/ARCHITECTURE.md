@@ -108,6 +108,7 @@ pub trait TorrentEngine: Send + Sync {
     async fn set_network(&self, n: NetworkConfig) -> Result<()>;    // port, bind iface, proxy, DHT on/off
     fn set_held(&self, held: bool);                                 // VPN guard: no lookups, adds and restores stay paused
     fn held(&self) -> bool;
+    fn held_back(&self) -> Vec<TorrentId>;                          // were running, came back paused by a held start
     async fn set_ip_filter(&self, f: Arc<IpFilter>) -> Result<()>;  // swap the active filter atomically; engine rejects blocked addrs in both directions
     async fn stream_url(&self, id: TorrentId, file: FileIdx) -> Result<Option<Url>>;
 }
