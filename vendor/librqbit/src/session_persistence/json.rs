@@ -104,6 +104,10 @@ impl JsonSessionPersistenceStore {
         tmp.write_all(&buf)
             .await
             .with_context(|| format!("error writing {tmp_filename:?}"))?;
+        // DRIFT PATCH: on the disk before the rename, or a power cut leaves an empty list.
+        tmp.sync_all()
+            .await
+            .with_context(|| format!("error flushing {tmp_filename:?}"))?;
         trace!(?tmp_filename, "wrote to temp file");
 
         tokio::fs::rename(&tmp_filename, &self.db_filename)
@@ -167,7 +171,12 @@ impl JsonSessionPersistenceStore {
                 .await
             {
                 Ok(mut f) => {
-                    if let Err(e) = f.write_all(&torrent_bytes).await {
+                    // DRIFT PATCH: flushed, the list written next relies on it.
+                    let written = async {
+                        f.write_all(&torrent_bytes).await?;
+                        f.sync_all().await
+                    };
+                    if let Err(e) = written.await {
                         warn!(error=?e, file=?torrent_bytes_file, "error writing torrent bytes")
                     }
                 }

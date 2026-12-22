@@ -18,6 +18,8 @@
   starts it the way it was started before the pause, so "Pause all" during the start-up checks let them seed.
 - `SessionOptions::disable_udp_trackers` (`session.rs`): only http(s) trackers are used. Drift sets it with a proxy, where
   UDP would go around the proxy; upstream's `disable_trackers` drops the http(s) ones too, which do use the proxy.
+- `session.json` and a new torrent's `.torrent` file are flushed to the disk (`session_persistence/json.rs`), the list before
+  it is renamed over the old one: after a power cut upstream can leave an empty list, which stops the next start.
 
 Wired in with `[patch.crates-io]` in the root Cargo.toml.
 
