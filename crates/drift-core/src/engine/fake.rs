@@ -95,6 +95,15 @@ impl FakeEngine {
         self.set_state(id, |_| true, to).expect("known torrent");
     }
 
+    /// Test helper: give a torrent a name, files and the folder they are in.
+    pub fn set_content(&self, id: &TorrentId, name: &str, files: &[&str], folder: &std::path::Path) {
+        let mut g = self.inner.lock().unwrap();
+        let e = g.torrents.get_mut(id).expect("known torrent");
+        e.stats.name = name.to_string();
+        e.files = files.iter().enumerate().map(|(index, p)| FileDetails { index, path: p.to_string(), size: 1, progress_bytes: 1, selected: true }).collect();
+        e.output_dir = Some(folder.to_path_buf());
+    }
+
     /// Test helper: the data on disk is now `bytes` (files deleted or damaged while the app was closed).
     pub fn set_progress(&self, id: &TorrentId, bytes: u64) {
         if let Some(e) = self.inner.lock().unwrap().torrents.get_mut(id) {
@@ -295,7 +304,7 @@ impl TorrentEngine for FakeEngine {
             files: e.files.clone(),
             peers,
             trackers: vec!["https://tracker.example.org/announce".into(), "udp://open.example.net:1337/announce".into()],
-            save_path: "C:\\Fake\\Downloads".into(),
+            save_path: e.output_dir.as_ref().map_or_else(|| "C:\\Fake\\Downloads".into(), |p| p.to_string_lossy().into_owned()),
         })
     }
 

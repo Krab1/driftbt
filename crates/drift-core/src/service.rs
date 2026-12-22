@@ -1,6 +1,8 @@
 //! The operations both front ends (desktop IPC, HTTP) perform on top of the manager. Anything a front end needs
 //! that isn't plain torrent control lives here once, so the two can't drift apart.
 
+use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -246,15 +248,73 @@ fn registry_error(e: crate::plugins::registry::RegistryError) -> ApiError {
     ApiError::new("plugin", &e.to_string())
 }
 
-/// Writes `<save folder>/<name>.m3u8` for a multi-file torrent. Returns the path, or `None` when the
-/// torrent has fewer than two video/audio files.
+/// Writes `<save folder>/<name>.m3u8` for a multi-file torrent, or `<name> (Drift).m3u8` when that name belongs
+/// to something else: nothing is ever written over. Returns the path, or `None` when the torrent has fewer than
+/// two video/audio files.
 pub async fn write_playlist(engine: &dyn TorrentEngine, id: &TorrentId) -> Result<Option<PathBuf>, EngineError> {
     let d = engine.details(id).await?;
     let paths: Vec<String> = d.files.iter().map(|f| f.path.clone()).collect();
     let Some(text) = playlist::m3u8(&paths) else { return Ok(None) };
     let safe: String = d.stats.name.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
     let name = if safe.trim().is_empty() { "playlist".to_string() } else { safe };
-    let path = Path::new(&d.save_path).join(format!("{name}.m3u8"));
-    std::fs::write(&path, text).map_err(|e| EngineError::Backend(format!("playlist write failed: {e}")))?;
-    Ok(Some(path))
+    // The torrent's own files are off limits even before they are on disk.
+    let fold = |p: &str| p.replace('\\', "/").to_lowercase();
+    let theirs: HashSet<String> = paths.iter().map(|p| fold(p)).collect();
+    let failed = |why: String| EngineError::Backend(format!("playlist write failed: {why}"));
+    for file in [format!("{name}.m3u8"), format!("{name} (Drift).m3u8")] {
+        if theirs.contains(&fold(&file)) {
+            continue;
+        }
+        let path = Path::new(&d.save_path).join(file);
+        // The text depends only on the file list, so an identical file is the one from an earlier run.
+        if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+            return Ok(Some(path));
+        }
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => return f.write_all(text.as_bytes()).map(|()| Some(path)).map_err(|e| failed(e.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(failed(e.to_string())),
+        }
+    }
+    Err(failed("both playlist names are already taken".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::fake::FakeEngine;
+    use crate::model::{AddRequest, AddSource};
+
+    #[tokio::test]
+    async fn a_playlist_never_overwrites_a_file_that_is_already_there() {
+        let dir = std::env::temp_dir().join(format!("drift-playlist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = FakeEngine::new();
+        let id = engine.add(AddRequest::new(AddSource::Magnet("1".repeat(40)))).await.unwrap();
+        let write = || write_playlist(&engine, &id);
+
+        // The torrent's own playlist, on disk, its name differing only in case.
+        engine.set_content(&id, "Artist - Album", &["01.mp3", "02.mp3", "artist - album.M3U8"], &dir);
+        std::fs::write(dir.join("artist - album.M3U8"), "theirs").unwrap();
+        let ours = write().await.unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("artist - album.M3U8")).unwrap(), "theirs");
+        assert_eq!(ours, dir.join("Artist - Album (Drift).m3u8"));
+        assert_eq!(write().await.unwrap().unwrap(), ours, "a repeat run reuses its own file");
+
+        // A torrent file of that name that isn't downloaded yet is not taken either.
+        engine.set_content(&id, "Later", &["01.mp3", "02.mp3", "Later.m3u8"], &dir);
+        assert_eq!(write().await.unwrap().unwrap(), dir.join("Later (Drift).m3u8"));
+        assert!(!dir.join("Later.m3u8").exists());
+
+        // A file of the user's own survives; with both names taken nothing is written over.
+        engine.set_content(&id, "Mine", &["01.mp3", "02.mp3"], &dir);
+        std::fs::write(dir.join("Mine.m3u8"), "my list").unwrap();
+        assert_eq!(write().await.unwrap().unwrap(), dir.join("Mine (Drift).m3u8"));
+        std::fs::write(dir.join("Mine (Drift).m3u8"), "my other list").unwrap();
+        assert!(write().await.is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("Mine.m3u8")).unwrap(), "my list");
+        assert_eq!(std::fs::read_to_string(dir.join("Mine (Drift).m3u8")).unwrap(), "my other list");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
