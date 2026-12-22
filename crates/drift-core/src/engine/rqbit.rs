@@ -3444,6 +3444,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// One file of an interrupted move is on neither side. If it is really gone the torrent comes back (and can fetch it
+    /// again); if its drive is away the torrent waits for it.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_torrent_comes_back_from_a_move_that_lost_a_file_unless_a_drive_is_away() {
+        for away in [false, true] {
+            let root = scratch(if away { "move-away" } else { "move-gone" });
+            let (cfg, engine, id) = saved_album(&root).await;
+            let from = root.join("dl/album");
+            let torrent = engine.saved(&id).unwrap();
+            let to = if away { fsmove::tests::absent_drive().join("album") } else { root.join("done/album") };
+            let mv = Move { files: fsmove::present(&from, &torrent.files).unwrap(), torrent, to, moved: false };
+            engine.remove(&id, false).await.unwrap();
+            engine.shutdown().await;
+            drop(engine);
+            std::fs::remove_file(from.join("b.bin")).unwrap();
+            let note = move_file(&root.join("state"), &id.0);
+            mv.save(&note).unwrap();
+
+            let next = RqbitEngine::new(cfg).await.unwrap();
+            assert_eq!(next.list().await.unwrap().iter().any(|t| t.id == id), !away, "away: {away}");
+            assert_eq!(note.exists(), away);
+            assert_eq!(std::fs::read(from.join("a.bin")).unwrap(), payload());
+            next.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
     /// The notes on moves are plain files. One that was tampered with must not get Drift to move or delete files that are
     /// not the torrent's.
     #[tokio::test]

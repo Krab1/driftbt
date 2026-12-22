@@ -70,8 +70,9 @@ pub fn move_files(from: &Path, to: &Path, files: &[Item], commit: impl FnOnce() 
 
 /// Ends a move that stopped part way, on the side that counts: `to` if it was committed (`moved`), `from` if not. Doing it
 /// again does no harm. It renames and deletes; only a file that is whole on both sides of a move being undone is read, to
-/// tell a copy from somebody else's file. An error means a file is still on the wrong side, or on neither (its drive may be
-/// away); the others are done. A spare copy that can't be deleted is only logged.
+/// tell a copy from somebody else's file. An error means a file is still on the wrong side, or on neither while the
+/// drive of one is away; the others are done. A file that is on neither although both drives are there is gone for good, and
+/// not an error. A spare copy that can't be deleted is only logged.
 pub fn settle(from: &Path, to: &Path, files: &[Item], moved: bool) -> io::Result<()> {
     let len = |p: &Path| std::fs::metadata(p).ok().map(|m| m.len());
     let one = |(r, original): &Item| -> io::Result<()> {
@@ -111,6 +112,12 @@ pub fn settle(from: &Path, to: &Path, files: &[Item], moved: bool) -> io::Result
             false
         };
         if !empty_stand_in && !dst.try_exists()? {
+            // Looked for once more after the drives are known to be there: one may have come back since the first look.
+            if reachable(from) && reachable(to) && !src.try_exists()? && !dst.try_exists()? {
+                // Really gone. Waiting for it would keep the torrent away for good; back in the list it can fetch it again.
+                eprintln!("{} is in neither folder any more", r.display());
+                return Ok(());
+            }
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} is in neither folder", r.display())));
         }
         if let Some(p) = src.parent() {
@@ -133,6 +140,13 @@ pub fn settle(from: &Path, to: &Path, files: &[Item], moved: bool) -> io::Result
         }
     }
     result
+}
+
+/// Whether the drive or share of `folder` is there. The folder itself may not be: a move makes it, and undoing one tidies it.
+// ponytail: only drive letters and network shares. A disk mounted in a folder (Linux, or NTFS mount points) looks like an
+// empty folder when it is away, so a file on it counts as gone; compare volume ids in the note if that matters.
+fn reachable(folder: &Path) -> bool {
+    folder.ancestors().any(|a| std::fs::metadata(a).is_ok())
 }
 
 fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
@@ -348,7 +362,7 @@ pub(crate) mod sparse {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
@@ -356,6 +370,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The root of a drive letter that nothing uses.
+    #[cfg(windows)]
+    pub(crate) fn absent_drive() -> PathBuf {
+        ('E'..='Z').rev().map(|l| PathBuf::from(format!("{l}:\\"))).find(|p| std::fs::metadata(p).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)).expect("a free drive letter")
     }
 
     fn put(p: &Path, text: &str) {
@@ -426,15 +446,32 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
-    /// A drive that is away right now looks like this: the move is not undone, so whoever asked must keep asking.
+    /// Both folders can be looked at (or could be made) and the file is in neither: it is gone, and waiting won't help.
     #[test]
-    fn undoing_a_move_whose_file_is_on_neither_side_is_not_done() {
+    fn a_file_that_is_really_gone_does_not_hold_up_undoing_a_move() {
         let root = scratch("neither");
         let (from, to) = (root.join("from"), root.join("to"));
-        put(&to.join("b.bin"), "b");
-        let e = settle(&from, &to, &[("gone.bin".into(), 5), ("b.bin".into(), 1)], false).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::NotFound);
-        assert!(from.join("b.bin").exists(), "the others are still put back");
+        let gone: Item = ("album/cd1/gone.bin".into(), 5);
+        settle(&from, &to, std::slice::from_ref(&gone), false).expect("neither folder is there yet, but the drive is");
+        put(&to.join("album/b.bin"), "b");
+        settle(&from, &to, &[gone, ("album/b.bin".into(), 1)], false).unwrap();
+        assert!(from.join("album/b.bin").exists(), "the others are still put back");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// With the drive of either folder away the file may well be on it, so whoever asked must keep asking.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_may_be_on_a_drive_that_is_away_is_waited_for() {
+        let root = scratch("away");
+        let away = absent_drive().join("x");
+        let files: [Item; 2] = [("gone.bin".into(), 5), ("b.bin".into(), 1)];
+        for (from, to) in [(&root, &away), (&away, &root)] {
+            assert_eq!(settle(from, to, &files[..1], false).unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
+        put(&root.join("b.bin"), "b");
+        assert!(settle(&root, &away, &files, false).is_err());
+        assert!(root.join("b.bin").exists());
         std::fs::remove_dir_all(root).ok();
     }
 
