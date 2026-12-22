@@ -602,6 +602,7 @@
   "That isn't a language code.": "Это не код языка.",
   "The port must be between 1 and 65535.": "Порт должен быть от 1 до 65535.",
   "The proxy address isn't valid. Use the form socks5://host:port.": "Адрес прокси недопустим. Используйте вид socks5://хост:порт.",
+  "Enter the proxy password again. The saved one is used only for the same user, host and port.": "Введите пароль прокси заново. Сохранённый используется только с тем же пользователем, хостом и портом.",
   "Category names must be different, 1 to 64 characters, on one line.": "Названия категорий должны быть разными, от 1 до 64 символов, в одну строку.",
   "A schedule time must be within a day.": "Время в расписании должно укладываться в сутки.",
   "The VPN adapter name isn't valid.": "Название адаптера VPN недопустимо.",

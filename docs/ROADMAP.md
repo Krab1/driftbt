@@ -184,6 +184,7 @@ Bugs found by the real-app run and fixed: ticker task spawned before the app sta
 | [x] FIX-71 (T-18 to T-21. T-19 was already fixed by FIX-51, checked in the mock. Unit test for plain-text server answers; the Test button's thrown-error path was not exercised) | Server errors read as parser messages, a plugin test hid its reason, Remove could be sent twice | Plain messages, one removal |
 | [x] FIX-72 (T-22: the pattern is `\\b` now; pause and resume are in `src/lib/actions.ts`) | The dependency check never matched | It can |
 | [x] FIX-73 (Enter twice; the remove buttons of the schedule wait for the save; a save is given up on after 30 s, 5 min with IP lists; the Details button of a failed row moved beside its message, measured at 1024 px. Unit tests of the give-up; no real hung server) | Double Enter added a category or list twice, a quick second removal was ignored, one hung save held up all later ones, Details covered the ETA | None of these happen |
+| [x] FIX-74 (every network field waits 21 min, so a hung one now holds later saves that long; a late answer makes the window re-read; unit tests, row lock checked in the mock; no real hung server) | A port or proxy save that downloads IP lists was given up on after 30 s and could show a rolled-back value; a pending removal left the row editable; retrying an added time slot could add two; a changed proxy with a hidden password said the address was invalid | None of these happen |
 
 ## Working agreements for agents
 - Pick the first `[ ]` task whose dependencies are done; mark `[~]` before you start.

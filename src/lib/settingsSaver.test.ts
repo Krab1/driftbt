@@ -60,12 +60,29 @@ test("a save that never answers is reported and doesn't hold up the next one", a
   await expect(save({ n: 2 })).resolves.toEqual({ n: 2 });
 });
 
-test("a save of the IP lists is given longer", async () => {
-  const save = settingsSaver<{ ip_filter?: number }>(
+test.each(["ip_filter", "listen_port", "upnp", "dht", "proxy"])("a save of %s is given longer", async (field) => {
+  const save = settingsSaver<Record<string, number>>(
     async () => ({}),
-    (patch) => new Promise((r) => setTimeout(() => r(patch), 20)),
+    (patch) => new Promise((r) => setTimeout(() => r(patch as Record<string, number>), 20)),
     5,
     200,
   );
-  await expect(save({ ip_filter: 1 })).resolves.toEqual({ ip_filter: 1 });
+  await expect(save({ [field]: 1 })).resolves.toEqual({ [field]: 1 });
+});
+
+test.each(["lands", "is refused"])("a save given up on that later %s asks for a re-read", async (end) => {
+  let settle!: () => void;
+  let late = 0;
+  const save = settingsSaver<{ n: number }>(
+    async () => ({ n: 0 }),
+    () => new Promise((ok, no) => (settle = () => (end === "lands" ? ok({ n: 1 }) : no(new Error("rolled back"))))),
+    5,
+    5,
+    () => late++,
+  );
+  await expect(save({ n: 1 })).rejects.toMatchObject({ code: "timeout" });
+  expect(late).toBe(0);
+  settle();
+  await new Promise((r) => setTimeout(r));
+  expect(late).toBe(1);
 });

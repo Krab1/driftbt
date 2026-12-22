@@ -70,7 +70,7 @@ impl Settings {
     pub fn with_password_of(mut self, stored: &Settings) -> Result<Self, String> {
         if let Some(p) = self.proxy.as_deref().filter(|p| p.contains(&format!(":{HIDDEN}@")) && without_password(p) == *p) {
             if stored.proxy.as_deref().map(without_password).as_deref() != Some(p) {
-                return Err("The proxy address isn't valid. Use the form socks5://host:port.".into());
+                return Err("Enter the proxy password again. The saved one is used only for the same user, host and port.".into());
             }
             self.proxy.clone_from(&stored.proxy);
         }
@@ -224,7 +224,7 @@ mod tests {
         }
         let stored = with("socks5://me:secret@h:1");
         for bad in ["socks5://me:***@evil:1", "socks5://you:***@h:1", "socks5://me:***@h:2", "http://me:***@h:1"] {
-            assert!(with(bad).with_password_of(&stored).is_err(), "{bad}");
+            assert!(with(bad).with_password_of(&stored).unwrap_err().starts_with("Enter the proxy password again"), "{bad}");
         }
         assert!(with("socks5://me:***@h:1").with_password_of(&Settings::default()).is_err());
         for new in ["socks5://me:other@evil:1", "socks5://h:1"] {

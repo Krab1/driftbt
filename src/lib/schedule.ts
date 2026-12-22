@@ -1,4 +1,4 @@
-import type { ScheduleSlot } from "./api/types";
+import type { ScheduleSlot, Settings } from "./api/types";
 import { N_, t, td } from "./i18n.svelte";
 
 export const DAYS = [N_("Mon"), N_("Tue"), N_("Wed"), N_("Thu"), N_("Fri"), N_("Sat"), N_("Sun")];
@@ -22,8 +22,19 @@ export function hasDay(days: number, day: number): boolean {
   return (days & (1 << day)) !== 0;
 }
 
+type Schedule = Settings["schedule"];
+
 export function toggleDay(days: number, day: number): number {
   return days ^ (1 << day);
+}
+
+/**
+ * Adds the default slot, unless there are already more than the `seen` ones on screen: then a first try that got no
+ * answer has landed, and a retry must not add a second.
+ */
+export function addSlot(cur: Schedule, seen: number): Partial<Schedule> {
+  if (cur.slots.length > seen) return {};
+  return { enabled: true, slots: [...cur.slots, { days: EVERY_DAY, from_min: 23 * 60, to_min: 7 * 60, down_kib: 0, up_kib: 0 }] };
 }
 
 /** One line saying when a slot applies, e.g. "Mon–Fri 09:00–17:00" or "Every day 23:00–07:00 (overnight)". */

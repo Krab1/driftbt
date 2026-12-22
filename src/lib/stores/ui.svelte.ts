@@ -41,6 +41,10 @@ export interface DraftFile {
 const save = settingsSaver<Settings>(
   () => api.getSettings(),
   (patch) => api.patchSettings(patch),
+  undefined,
+  undefined,
+  // A save given up on has now landed or been rolled back.
+  () => void ui.rereadSettings(),
 );
 
 let nextToast = 1;
@@ -156,14 +160,21 @@ class Ui {
       return true;
     } catch (e) {
       this.toast(td((e as { message?: string }).message ?? t("Couldn't save your settings.")), "error");
-      try {
-        this.settings = await within(api.getSettings());
-      } catch {
-        /* keep what we have */
-      }
-      this.settingsRev++;
+      await this.rereadSettings();
       return false;
     }
+  }
+
+  /** Shows the settings actually in force, after a save that was refused or given up on. */
+  async rereadSettings() {
+    try {
+      this.settings = await within(api.getSettings());
+      void this.followLanguage();
+      void this.refreshLimits();
+    } catch {
+      /* keep what we have */
+    }
+    this.settingsRev++;
   }
 
   guard = $state<GuardStatus>({ state: "off", paused: 0 });

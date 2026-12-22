@@ -595,6 +595,7 @@
   "That isn't a language code.": "Eso no es un código de idioma.",
   "The port must be between 1 and 65535.": "El puerto debe estar entre 1 y 65535.",
   "The proxy address isn't valid. Use the form socks5://host:port.": "La dirección del proxy no es válida. Usa el formato socks5://host:puerto.",
+  "Enter the proxy password again. The saved one is used only for the same user, host and port.": "Vuelve a introducir la contraseña del proxy. La guardada solo se usa con el mismo usuario, host y puerto.",
   "Category names must be different, 1 to 64 characters, on one line.": "Los nombres de categoría deben ser distintos, de 1 a 64 caracteres y en una línea.",
   "A schedule time must be within a day.": "Una hora del horario debe estar dentro de un día.",
   "The VPN adapter name isn't valid.": "El nombre del adaptador de VPN no es válido.",

@@ -2,7 +2,7 @@
   import { t, td } from "../i18n.svelte";
   import type { ScheduleSlot } from "../api";
   import { MAX_KIB } from "../rate";
-  import { DAYS, describeSlot, fromTime, hasDay, toggleDay, toTime } from "../schedule";
+  import { addSlot, DAYS, describeSlot, fromTime, hasDay, toggleDay, toTime } from "../schedule";
   import { ui } from "../stores/ui.svelte";
   import Icon from "./Icon.svelte";
 
@@ -15,7 +15,7 @@
   const patch = (i: number, p: Partial<ScheduleSlot>) => edit(i, () => p);
   /** Sets the day to the opposite of what the button showed, so a second click before the redraw doesn't undo the first. */
   const flipDay = (i: number, day: number, shown: boolean) => edit(i, (s) => ({ days: hasDay(s.days, day) === shown ? toggleDay(s.days, day) : s.days }));
-  // Until a removal is saved the rows on screen are out of date, so the remove buttons are off: a click then
+  // Until a removal is saved the rows on screen are out of date, so they are off: a click or an edit then
   // could hit the wrong slot.
   let removing = $state(false);
   const remove = async (i: number) => {
@@ -42,19 +42,19 @@
     <div class="slot" role="group" aria-label={t("Slot {n}: {what}", { n: i + 1, what: describeSlot(s) })}>
       <div class="days" role="group" aria-label={t("Days")}>
         {#each DAYS as d, day (d)}
-          <button class="day" class:on={hasDay(s.days, day)} aria-pressed={hasDay(s.days, day)} aria-label={td(d)} onclick={() => flipDay(i, day, hasDay(s.days, day))}>{td(d)[0]}</button>
+          <button class="day" disabled={removing} class:on={hasDay(s.days, day)} aria-pressed={hasDay(s.days, day)} aria-label={td(d)} onclick={() => flipDay(i, day, hasDay(s.days, day))}>{td(d)[0]}</button>
         {/each}
       </div>
-      <label>{t("From")} <input type="time" value={toTime(s.from_min)} onchange={(e) => patch(i, { from_min: time(e, s.from_min) })} /></label>
-      <label>{t("to")} <input type="time" value={toTime(s.to_min)} onchange={(e) => patch(i, { to_min: time(e, s.to_min) })} /></label>
-      <label>{t("Down")} <input type="number" min="0" step="50" inputmode="numeric" value={s.down_kib || ""} placeholder={t("None")} onchange={(e) => patch(i, { down_kib: kib(e) })} /> {t("KiB/s")}</label>
-      <label>{t("Up")} <input type="number" min="0" step="50" inputmode="numeric" value={s.up_kib || ""} placeholder={t("None")} onchange={(e) => patch(i, { up_kib: kib(e) })} /> {t("KiB/s")}</label>
+      <label>{t("From")} <input type="time" disabled={removing} value={toTime(s.from_min)} onchange={(e) => patch(i, { from_min: time(e, s.from_min) })} /></label>
+      <label>{t("to")} <input type="time" disabled={removing} value={toTime(s.to_min)} onchange={(e) => patch(i, { to_min: time(e, s.to_min) })} /></label>
+      <label>{t("Down")} <input type="number" disabled={removing} min="0" step="50" inputmode="numeric" value={s.down_kib || ""} placeholder={t("None")} onchange={(e) => patch(i, { down_kib: kib(e) })} /> {t("KiB/s")}</label>
+      <label>{t("Up")} <input type="number" disabled={removing} min="0" step="50" inputmode="numeric" value={s.up_kib || ""} placeholder={t("None")} onchange={(e) => patch(i, { up_kib: kib(e) })} /> {t("KiB/s")}</label>
       <button class="btn ghost icon" aria-label={t("Remove slot {n}", { n: i + 1 })} disabled={removing} onclick={() => remove(i)}><Icon name="x" size={14} /></button>
       <small class="sum">{describeSlot(s)}{s.from_min > s.to_min ? t(" — runs past midnight into the next day") : ""}</small>
     </div>
   {/each}
 
-  <button class="btn add" onclick={() => save((c) => ({ enabled: true, slots: [...c.slots, { days: 127, from_min: 23 * 60, to_min: 7 * 60, down_kib: 0, up_kib: 0 }] }))}><Icon name="plus" />{t("Add a time slot")}</button>
+  <button class="btn add" onclick={() => { const seen = schedule.slots.length; save((c) => addSlot(c, seen)); }}><Icon name="plus" />{t("Add a time slot")}</button>
 </div>
 
 <style>

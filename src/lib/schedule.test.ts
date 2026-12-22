@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { describeSlot, fromTime, hasDay, toggleDay, toTime } from "./schedule";
+import { addSlot, describeSlot, fromTime, hasDay, toggleDay, toTime } from "./schedule";
 
 test("time conversion round-trips and rejects nonsense", () => {
   expect(toTime(570)).toBe("09:30");
@@ -29,4 +29,14 @@ test("slots read like a sentence", () => {
   expect(describeSlot(slot(96, 0, 0))).toBe("Sat, Sun all day");
   expect(describeSlot(slot(0, 60, 120))).toBe("No days 01:00–02:00");
   expect(describeSlot(slot(1 | 4 | 16, 60, 120))).toBe("Mon, Wed, Fri 01:00–02:00");
+});
+
+test("adding a slot again after no answer doesn't make two", () => {
+  const empty = { enabled: false, slots: [] };
+  const added = { ...empty, ...addSlot(empty, 0) };
+  expect(added.slots).toHaveLength(1);
+  expect(added.enabled).toBe(true);
+  // the retry still shows no rows, but the first try has landed
+  expect(addSlot(added, 0)).toEqual({});
+  expect(addSlot(added, 1).slots).toHaveLength(2);
 });
