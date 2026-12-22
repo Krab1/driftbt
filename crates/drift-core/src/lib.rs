@@ -6,6 +6,7 @@ pub mod engine;
 pub mod fsmove;
 pub mod errors;
 pub mod events;
+mod existing;
 pub mod geoip;
 pub mod guard;
 pub mod ipfilter;

@@ -38,6 +38,9 @@ pub enum EngineError {
 /// Part of the `Backend` text when a torrent would be saved where Drift keeps its own files.
 pub const OWN_FOLDER: &str = "the folder is inside Drift's own session folder";
 
+/// Part of the `Backend` text when a file that isn't the torrent's is where one of its files would go.
+pub const TAKEN: &str = "a file of something else is there already";
+
 /// Error of a torrent whose saved folder its own name chose (possible before 0.1.58). It is held until its files are moved.
 pub const ASTRAY: &str = "the torrent's saved folder is outside the save folder";
 
@@ -47,7 +50,8 @@ pub type Result<T> = std::result::Result<T, EngineError>;
 pub trait TorrentEngine: Send + Sync {
     /// Adding a torrent that is already managed returns its existing id. `Timeout` means the details didn't come within
     /// `AddRequest::patience`, or that `set_network` ended the lookup: nothing was added, and asking again is how to keep
-    /// waiting.
+    /// waiting. Files that are in the folder already are used if they are this torrent's, whole or in part; if anything else is in
+    /// the way nothing is changed and it is a `Backend` with `TAKEN` in it.
     async fn add(&self, req: AddRequest) -> Result<TorrentId>;
     /// Read a torrent's name and file list without starting it. Magnets are resolved from peers and
     /// may return `Timeout`.

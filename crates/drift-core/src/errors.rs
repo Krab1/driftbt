@@ -80,6 +80,9 @@ impl From<crate::engine::EngineError> for ApiError {
                 if raw.contains(crate::engine::ASTRAY) {
                     return Self::new("engine", &plain_error(Some(&raw)).unwrap_or_default()).with_detail(raw);
                 }
+                if raw.contains(crate::engine::TAKEN) || raw.contains("allow_overwrite = false") {
+                    return Self::new("engine", "Another file is already where this torrent would save one, and it isn't clearly this torrent's. Nothing was changed. Choose another folder, or move that file away.").with_detail(raw);
+                }
                 // Without a proxy there is always local discovery to ask, so this only comes up with one.
                 if raw.contains("no known way to resolve peers") {
                     return Self::new("engine", "With a proxy set, this magnet has no tracker Drift can use.").with_detail(raw);

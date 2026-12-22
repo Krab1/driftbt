@@ -96,6 +96,15 @@ pub use session::{
     SUPPORTED_SCHEMES, Session, SessionOptions, SessionPersistenceConfig,
 };
 pub use stream_connect::ConnectionOptions;
+
+/// DRIFT PATCH (see vendor/README.md): the hash pieces are checked with.
+pub fn sha1(data: &[u8]) -> [u8; 20] {
+    use sha1w::ISha1;
+    let mut h = sha1w::Sha1::new();
+    h.update(data);
+    h.finish()
+}
+
 pub use torrent_state::{
     ManagedTorrent, ManagedTorrentShared, ManagedTorrentState, TorrentMetadata, TorrentStats,
     TorrentStatsState,

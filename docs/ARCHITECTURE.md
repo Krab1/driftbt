@@ -93,7 +93,7 @@ Dependencies point one way: `commands → core → (engine trait, store trait)`;
 ```rust
 #[async_trait]
 pub trait TorrentEngine: Send + Sync {
-    async fn add(&self, req: AddRequest) -> Result<TorrentId>;     // magnet | file bytes | url
+    async fn add(&self, req: AddRequest) -> Result<TorrentId>;     // magnet | file bytes | url; files already there: D-86
     async fn list(&self) -> Vec<TorrentStats>;                      // cheap, called by the tick
     async fn details(&self, id: TorrentId) -> Result<TorrentDetails>; // files, peers, trackers
     async fn pause(&self, id: TorrentId) -> Result<()>;

@@ -20,8 +20,9 @@ use librqbit::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{EngineError, OpenFile, Result, TorrentEngine, ASTRAY};
+use super::{EngineError, OpenFile, Result, TorrentEngine, ASTRAY, TAKEN};
 use crate::errors::plain_error;
+use crate::existing::{self, Refused, Wanted};
 use crate::fsmove::{self, Settled, Side};
 use crate::model::*;
 
@@ -445,6 +446,11 @@ mod sparse_storage {
             self.0.checked.lock().unwrap().insert(*hash);
         }
 
+        /// It didn't come after all.
+        pub fn not_known(&self, hash: &Id20) {
+            self.0.checked.lock().unwrap().remove(hash);
+        }
+
         /// The user changed which files of a torrent are picked. Called before the torrent itself is told, so the files
         /// that are now picked get their stored bytes written into the real file first.
         pub fn set_picks(&self, hash: &Id20, picked: &HashSet<usize>) {
@@ -474,6 +480,7 @@ mod sparse_storage {
                 epoch: Instant::now(),
                 store: self.0.store_for(shared.info_hash),
                 tidied: AtomicBool::new(false),
+                made_all: AtomicBool::new(false),
                 picked: Mutex::new(None),
                 piece_len: u64::from(metadata.lengths().default_piece_length()),
                 total: metadata.lengths().total_length(),
@@ -740,6 +747,8 @@ mod sparse_storage {
         store: Arc<Mutex<Option<Store>>>,
         /// The empty files librqbit's own check created for files that were not picked have been removed.
         tidied: AtomicBool,
+        /// `init` had librqbit's storage create every file, so none was there before and an empty one is nobody's.
+        made_all: AtomicBool,
         /// Which files are picked: `None` until asked of the torrent; inside, `None` means all of them. After the first
         /// time it is kept up to date by `set_picks`, so reading and writing never go back to the torrent for it (its
         /// own lock may be held by whoever is reading).
@@ -829,7 +838,7 @@ mod sparse_storage {
                 let Ok(meta) = std::fs::metadata(&path) else { continue };
                 if meta.file_attributes() & 0x200 != 0 && looks_like_stub(meta.len(), crate::fsmove::sparse::allocated_bytes(&path), self.piece_len) {
                     let _ = self.migrate_stub(id, &path);
-                } else if meta.len() == 0 && std::fs::remove_file(&path).is_ok() {
+                } else if meta.len() == 0 && self.made_all.load(Ordering::Acquire) && std::fs::remove_file(&path).is_ok() {
                     let mut dir = path.parent();
                     while let Some(d) = dir.filter(|d| *d != folder && d.starts_with(folder)) {
                         if std::fs::remove_dir(d).is_err() {
@@ -1090,6 +1099,7 @@ mod sparse_storage {
                     self.files.link.0.checked.lock().unwrap().remove(&shared.info_hash);
                     return Err(e);
                 }
+                self.files.made_all.store(true, Ordering::Release);
             }
             Ok(())
         }
@@ -1126,6 +1136,10 @@ mod sparse_storage {
             // and its full size being reserved on the disk. Writing creates the file when data really arrives; a torrent
             // that was just added has its files already (the clash check in `init` made them).
             if !path.exists() {
+                return Ok(());
+            }
+            // Only ever made longer: what is beyond the torrent's length was put there by somebody else.
+            if std::fs::metadata(&path)?.len() >= length {
                 return Ok(());
             }
             // A handle for this alone, gone again at once.
@@ -1357,6 +1371,37 @@ async fn add_insisting(session: &Arc<Session>, tries: u32, make: impl Fn() -> (A
 
 fn parse_hash(hash: &str) -> Result<librqbit::dht::Id20> {
     librqbit::dht::Id20::from_str(hash).map_err(|_| EngineError::NotFound)
+}
+
+/// Whether the files of a torrent are in `folder` already (see `existing::belongs`). An error if something else is.
+fn finds_its_files(torrent: &[u8], folder: &Path) -> Result<bool> {
+    let info = librqbit::torrent_from_bytes(torrent).map_err(backend)?.info.data.validate().map_err(backend)?;
+    let files: Vec<Wanted> = info.iter_file_details().map(|f| Wanted { path: f.filename.to_pathbuf(), len: f.len, padding: f.attrs().padding }).collect();
+    // Refused later on; here nothing outside the folder is even read.
+    if !files.iter().all(|f| plain_relative(&f.path)) {
+        return Ok(false);
+    }
+    let right = |piece: u32, data: &[u8]| info.info().compare_hash(piece, librqbit::sha1(data)) == Some(true);
+    existing::belongs(folder, &files, info.lengths().default_piece_length().into(), right).map_err(|e| {
+        EngineError::Backend(match e {
+            Refused::Taken(f) => format!("{TAKEN}: {}", folder.join(f).display()),
+            Refused::Io(f, e) => format!("couldn't read {}: {e}", folder.join(f).display()),
+        })
+    })
+}
+
+/// For the time a torrent with files of its own is being added: no clash with them is looked for. Taken back if the add fails
+/// or is given up, so the next one is looked at again.
+#[cfg(windows)]
+struct Known<'a>(&'a RqbitEngine, Link, librqbit::dht::Id20);
+
+#[cfg(windows)]
+impl Drop for Known<'_> {
+    fn drop(&mut self) {
+        if self.0.session().get(TorrentIdOrHash::Hash(self.2)).is_none() {
+            self.1.not_known(&self.2);
+        }
+    }
 }
 
 /// Adds a torrent back with its files in `folder`; what is there is checked.
@@ -1790,13 +1835,28 @@ impl TorrentEngine for RqbitEngine {
         }
         let output_folder = torrent_folder(&base, &p.name, p.files.len(), req.folder_for_single);
         self.not_our_own(&output_folder, p.files.iter().map(|f| Path::new(&f.path)))?;
+        // Reading them can take minutes, so nothing is locked meanwhile.
+        let its_own = match &source {
+            AddSource::FileBytes(torrent) if self.handle(&p.id).is_err() && !self.being_moved(&p.id) => {
+                let (torrent, folder) = (torrent.clone(), output_folder.clone());
+                tokio::task::spawn_blocking(move || finds_its_files(&torrent, &folder)).await.map_err(backend)??
+            }
+            _ => false,
+        };
         let _same_session = self.rebuild.read().await;
         // Out of the session only because it is being moved: a second one would write into the folders of the move.
         if self.handle(&p.id).is_err() && self.being_moved(&p.id) {
             return Err(EngineError::Backend("this torrent is being moved".into()));
         }
+        #[cfg(windows)]
+        let _known = its_own.then(|| {
+            let known = Known(self, self.link(), parse_hash(&p.id.0).expect("an id of the engine's"));
+            known.1.known(&known.2);
+            known
+        });
         let make = || {
             let opts = AddTorrentOptions {
+                overwrite: its_own,
                 paused: req.paused || self.held(),
                 only_files: only_files.clone(),
                 output_folder: Some(output_folder.to_string_lossy().into_owned()),
@@ -2973,8 +3033,103 @@ mod tests {
         let engine = RqbitEngine::new(engine_cfg(&dl, None)).await.unwrap();
         let mut req = AddRequest::new(AddSource::FileBytes(sd.torrent.clone()));
         req.peers = vec![sd.addr];
-        assert!(engine.add(req).await.is_err());
-        assert_eq!(std::fs::read(dl.join("seedme.bin")).unwrap(), b"my own data");
+        // Also after the torrent has been here with files of its own.
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("seedme.bin"), payload()).unwrap();
+        let mut own = AddRequest::new(AddSource::FileBytes(sd.torrent.clone()));
+        own.output_dir = Some(other);
+        for _ in 0..2 {
+            let e = engine.add(req.clone()).await.expect_err("a foreign file").to_string();
+            assert!(e.contains(crate::engine::TAKEN) && e.contains("seedme.bin"), "{e}");
+            assert_eq!(std::fs::read(dl.join("seedme.bin")).unwrap(), b"my own data");
+            assert_eq!(engine.list().await.unwrap().len(), 0);
+            let id = engine.add(own.clone()).await.unwrap();
+            engine.remove(&id, false).await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Files that are the torrent's own, whole or in part, are checked and used; only what is missing is fetched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn adding_a_torrent_whose_files_are_there_goes_on_from_them() {
+        let root = scratch("own-files");
+        let (seed_dir, whole, part) = (root.join("seed"), root.join("whole"), root.join("part"));
+        for d in [&seed_dir, &whole, &part] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let sd = seeder(&seed_dir, None).await;
+        let engine = RqbitEngine::new(engine_cfg(&whole, None)).await.unwrap();
+        std::fs::write(whole.join("seedme.bin"), payload()).unwrap();
+        // Nobody to download from: what is there has to be enough.
+        let id = engine.add(AddRequest::new(AddSource::FileBytes(sd.torrent.clone()))).await.unwrap();
+        assert_eq!(state_after(&engine, &id, 30).await, (TorrentState::Seeding, payload().len() as u64));
+        engine.remove(&id, false).await.unwrap();
+        assert_eq!(std::fs::read(whole.join("seedme.bin")).unwrap(), payload());
+
+        // An interrupted download: the file stops in the second of its two pieces.
+        std::fs::write(part.join("seedme.bin"), &payload()[..2_500_000]).unwrap();
+        let mut req = AddRequest::new(AddSource::FileBytes(sd.torrent.clone()));
+        (req.output_dir, req.paused, req.peers) = (Some(part.clone()), true, vec![sd.addr]);
+        let id = engine.add(req).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while engine.list().await.unwrap()[0].progress_bytes < 2 << 20 {
+            assert!(Instant::now() < deadline, "what is there is not counted: {:?}", engine.list().await.unwrap());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        engine.resume(&id).await.unwrap();
+        assert_eq!(state_after(&engine, &id, 60).await.0, TorrentState::Seeding);
+        assert_eq!(std::fs::read(part.join("seedme.bin")).unwrap(), payload());
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A file that is there although it isn't picked stays, even an empty one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn files_that_are_there_but_not_picked_stay() {
+        let root = scratch("own-unpicked");
+        let (cfg, engine, id) = saved_album(&root).await;
+        engine.remove(&id, false).await.unwrap();
+        let album = root.join("dl/album");
+        // (librqbit makes a torrent without its last hash when an empty file comes last.)
+        std::fs::write(album.join("0.txt"), b"").unwrap();
+        let torrent = create_torrent(&album, CreateTorrentOptions::default(), &BlockingSpawner::new(1)).await.unwrap().as_bytes().unwrap();
+        let mut req = AddRequest::new(AddSource::FileBytes(torrent.to_vec()));
+        req.only_files = Some(vec![engine.inspect(req.source.clone()).await.unwrap().files.iter().find(|f| f.path == "a.bin").unwrap().index]);
+        let id = engine.add(req).await.unwrap();
+        assert_eq!(state_after(&engine, &id, 30).await.0, TorrentState::Seeding);
+        let all_there = || {
+            assert_eq!(std::fs::read(album.join("a.bin")).unwrap(), payload());
+            assert_eq!(std::fs::read(album.join("b.bin")).unwrap(), &payload()[..1_000_000]);
+            assert!(album.join("0.txt").exists());
+        };
+        all_there();
+        engine.shutdown().await;
+        drop(engine);
+        let again = RqbitEngine::new(cfg).await.unwrap();
+        assert_eq!(state_after(&again, &id, 30).await.0, TorrentState::Seeding);
+        again.recheck(&id).await.unwrap();
+        assert_eq!(state_after(&again, &id, 30).await.0, TorrentState::Seeding);
+        all_there();
+        again.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The user's file got longer while Drift was closed: starting the torrent does not cut it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_file_that_is_longer_than_the_torrents_is_not_cut() {
+        let root = scratch("longer");
+        let (cfg, engine, id) = saved_album(&root).await;
+        engine.shutdown().await;
+        drop(engine);
+        let a = root.join("dl/album/a.bin");
+        let mut longer = payload();
+        longer.extend(b"added by the user");
+        std::fs::write(&a, &longer).unwrap();
+        let engine = RqbitEngine::new(cfg).await.unwrap();
+        assert_eq!(state_after(&engine, &id, 30).await.0, TorrentState::Seeding);
+        assert_eq!(std::fs::read(&a).unwrap().len(), longer.len());
+        engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 

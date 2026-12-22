@@ -525,6 +525,7 @@
   "Can't update while torrent initializing, try again later.": "Aktualisieren nicht möglich, solange der Torrent initialisiert wird; versuche es später.",
   "The torrent engine hit a problem. Try again.": "In der Torrent-Engine ist ein Problem aufgetreten. Versuche es erneut.",
   "Drift is still moving this torrent. Try again when that is done.": "Drift verschiebt diesen Torrent noch. Versuche es danach erneut.",
+  "Another file is already where this torrent would save one, and it isn't clearly this torrent's. Nothing was changed. Choose another folder, or move that file away.": "Dort, wo dieser Torrent speichern würde, liegt schon eine andere Datei, die nicht eindeutig zu ihm gehört. Es wurde nichts geändert. Wähle einen anderen Ordner oder verschiebe die Datei.",
   "This torrent was saved outside your download folder, so Drift holds it. Use Move files to choose a folder for it, or remove it.": "Dieser Torrent wurde außerhalb deines Download-Ordners gespeichert, daher hält Drift ihn an. Wähle mit „Dateien verschieben“ einen Ordner für ihn oder entferne ihn.",
   "Drift keeps its own data in that folder. Choose another one.": "Drift speichert in diesem Ordner seine eigenen Daten. Wähle einen anderen.",
   "With a proxy set, this magnet has no tracker Drift can use.": "Mit gesetztem Proxy hat dieser Magnet-Link keinen Tracker, den Drift nutzen kann.",
