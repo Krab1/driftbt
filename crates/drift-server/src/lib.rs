@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -107,6 +107,21 @@ async fn to_the_end(req: Request, next: Next) -> Response {
     tokio::spawn(next.run(req)).await.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+/// What the pages may do: run only Drift's own files, and not inside another site's page. The styles as in tauri.conf.json.
+const PAGE_RULES: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+async fn page_rules(req: Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    for (name, value) in [
+        (header::CONTENT_SECURITY_POLICY, PAGE_RULES),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
+    ] {
+        resp.headers_mut().insert(name, HeaderValue::from_static(value));
+    }
+    resp
+}
+
 pub fn router(shared: S) -> Router {
     let api = Router::new()
         .route("/torrents", get(list).post(add))
@@ -156,7 +171,7 @@ pub fn router(shared: S) -> Router {
         // Single-page app: unknown paths get index.html.
         app = app.fallback_service(ServeDir::new(dir).fallback(ServeFile::new(dir.join("index.html"))));
     }
-    app.with_state(shared)
+    app.layer(middleware::from_fn(page_rules)).with_state(shared)
 }
 
 // --- handlers ---------------------------------------------------------------------------------------------------
@@ -319,17 +334,17 @@ async fn playlist(State(s): State<S>, Path(id): Path<String>) -> Res<String> {
 }
 
 async fn get_settings(State(s): State<S>) -> Json<Settings> {
-    Json(s.svc.settings.lock().unwrap().clone())
+    Json(s.svc.settings.lock().unwrap().shown())
 }
 
 async fn put_settings(State(s): State<S>, Json(new): Json<Settings>) -> Res<Settings> {
     s.svc.apply_settings(new).await?;
-    Ok(Json(s.svc.settings.lock().unwrap().clone()))
+    Ok(Json(s.svc.settings.lock().unwrap().shown()))
 }
 
 async fn patch_settings(State(s): State<S>, Json(patch): Json<serde_json::Map<String, serde_json::Value>>) -> Res<Settings> {
     s.svc.patch_settings(patch).await?;
-    Ok(Json(s.svc.settings.lock().unwrap().clone()))
+    Ok(Json(s.svc.settings.lock().unwrap().shown()))
 }
 
 async fn limits(State(s): State<S>) -> Json<LimitsStatus> {
@@ -510,6 +525,47 @@ mod tests {
         assert!(gone.is_err(), "dropped before the answer");
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         assert!(done.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn every_answer_has_the_page_rules() {
+        let (app, dir) = app("headers");
+        for uri in ["/", "/api/health", "/api/settings"] {
+            let resp = app.clone().oneshot(HttpRequest::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(resp.headers()[header::CONTENT_SECURITY_POLICY], PAGE_RULES, "{uri}");
+            assert_eq!(resp.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(resp.headers()[header::REFERRER_POLICY], "no-referrer");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// With the token alone nobody learns the password of the proxy, or has it sent to a server of their own.
+    #[tokio::test]
+    async fn the_proxy_password_stays_here() {
+        let (app, dir) = app("proxy-pw");
+        let patch = async |v: serde_json::Value| call(&app, "PATCH", "/api/settings", Some(TOKEN), Some(v)).await;
+        let (full, shown) = ("socks5://me:secret@127.0.0.1:1080", "socks5://me:***@127.0.0.1:1080");
+        assert_eq!(patch(serde_json::json!({ "proxy": full })).await.1["proxy"], shown);
+        let (_, mut all) = call(&app, "GET", "/api/settings", Some(TOKEN), None).await;
+        assert_eq!(all["proxy"], shown);
+        let on_disk = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(dir.join("settings.json")).unwrap()).unwrap()["proxy"].clone();
+        all["theme"] = "dark".into();
+        assert_eq!(call(&app, "PUT", "/api/settings", Some(TOKEN), Some(all)).await.1["proxy"], shown);
+        assert_eq!(patch(serde_json::json!({ "proxy": shown, "theme": "light" })).await.0, StatusCode::OK);
+        assert_eq!(on_disk(), full);
+        assert_eq!(patch(serde_json::json!({ "proxy": "socks5://me:***@evil.example:1080" })).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(on_disk(), full);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// An id nobody knows is an error, and leaves nothing behind.
+    #[tokio::test]
+    async fn category_tags_goal_and_priority_of_an_unknown_torrent_are_refused() {
+        let (app, dir) = app("unknown-id");
+        for (what, body) in [("category", serde_json::json!({ "category": "x" })), ("tags", serde_json::json!({ "tags": ["x"] })), ("goal", serde_json::json!({ "goal": null })), ("priority", serde_json::json!({ "priority": "high" }))] {
+            assert_eq!(call(&app, "PUT", &format!("/api/torrents/nope/{what}"), Some(TOKEN), Some(body)).await.0, StatusCode::NOT_FOUND, "{what}");
+        }
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]

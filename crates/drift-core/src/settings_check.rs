@@ -45,7 +45,38 @@ fn http_url(s: &str) -> bool {
     crate::plugins::is_http_url(s) && s.len() <= URL_CHARS && !s.contains(char::is_whitespace) && plain(s, URL_CHARS)
 }
 
+/// Shown instead of the proxy password.
+const HIDDEN: &str = "***";
+
+/// The proxy address with `HIDDEN` for its password, if it has one.
+fn without_password(proxy: &str) -> String {
+    let parts = || {
+        let (login, host) = proxy.rsplit_once('@')?;
+        let (scheme, login) = login.split_once("://")?;
+        let (user, _) = login.split_once(':')?;
+        Some(format!("{scheme}://{user}:{HIDDEN}@{host}"))
+    };
+    parts().unwrap_or_else(|| proxy.to_string())
+}
+
 impl Settings {
+    /// What a client gets to see: everything but the proxy password.
+    pub fn shown(&self) -> Self {
+        Self { proxy: self.proxy.as_deref().map(without_password), ..self.clone() }
+    }
+
+    /// A client sends back what it was shown: the hidden password then stands for the `stored` one. Only for the same
+    /// user at the same address, or the password could be sent to a server of the client's choice.
+    pub fn with_password_of(mut self, stored: &Settings) -> Result<Self, String> {
+        if let Some(p) = self.proxy.as_deref().filter(|p| p.contains(&format!(":{HIDDEN}@")) && without_password(p) == *p) {
+            if stored.proxy.as_deref().map(without_password).as_deref() != Some(p) {
+                return Err("The proxy address isn't valid. Use the form socks5://host:port.".into());
+            }
+            self.proxy.clone_from(&stored.proxy);
+        }
+        Ok(self)
+    }
+
     /// The settings as they will be stored, or a plain sentence saying what is wrong. Out-of-range numbers are held to
     /// the range (the speed limit to 10 Gbit/s); anything that is not the right kind of value is refused.
     pub fn checked(mut self) -> Result<Settings, String> {
@@ -177,6 +208,28 @@ mod tests {
         assert!(bad(|s| s.schedule.slots = vec![crate::schedule::Slot { days: 1, from_min: 1440, to_min: 0, down_kib: 0, up_kib: 0 }]));
         assert!(bad(|s| s.proxy = Some("socks5://h:1\nx".into())));
         assert!(bad(|s| s.vpn_guard.adapter = Some("x".repeat(201))));
+    }
+
+    #[test]
+    fn the_proxy_password_is_not_shown_and_comes_back_only_for_the_same_proxy() {
+        let with = |p: &str| Settings { proxy: Some(p.into()), ..Settings::default() };
+        for (is, shown) in [
+            ("socks5://me:se:c@ret@h:1", "socks5://me:***@h:1"),
+            ("socks5://:secret@h:1", "socks5://:***@h:1"),
+            ("socks5://me@h:1", "socks5://me@h:1"),
+            ("socks5://h:1", "socks5://h:1"),
+        ] {
+            assert_eq!(with(is).shown().proxy.as_deref(), Some(shown));
+            assert_eq!(with(shown).with_password_of(&with(is)).unwrap().proxy.as_deref(), Some(is));
+        }
+        let stored = with("socks5://me:secret@h:1");
+        for bad in ["socks5://me:***@evil:1", "socks5://you:***@h:1", "socks5://me:***@h:2", "http://me:***@h:1"] {
+            assert!(with(bad).with_password_of(&stored).is_err(), "{bad}");
+        }
+        assert!(with("socks5://me:***@h:1").with_password_of(&Settings::default()).is_err());
+        for new in ["socks5://me:other@evil:1", "socks5://h:1"] {
+            assert_eq!(with(new).with_password_of(&stored).unwrap().proxy.as_deref(), Some(new));
+        }
     }
 
     #[test]

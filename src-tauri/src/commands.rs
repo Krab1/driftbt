@@ -308,7 +308,7 @@ pub async fn install_update(app: tauri::AppHandle) -> ApiResult<()> {
 
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> Settings {
-    state.settings.lock().unwrap().clone()
+    state.settings.lock().unwrap().shown()
 }
 
 /// A label for the tray menu or a notice: one short line of plain text.
@@ -344,7 +344,7 @@ pub async fn patch_settings(state: State<'_, AppState>, patch: serde_json::Map<S
             ApiError { code: "settings", message: "Couldn't save your settings. Check that the app data folder is writable.".into(), detail: None }
         })?;
     }
-    Ok(settings)
+    Ok(settings.shown())
 }
 
 #[cfg(test)]

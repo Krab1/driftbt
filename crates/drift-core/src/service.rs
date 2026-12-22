@@ -122,7 +122,8 @@ impl Service {
 
     async fn apply(&self, new: Settings) -> Result<Settings, ApiError> {
         // Checked and held to range first: what is stored (and handed back to the caller) is the checked copy.
-        let new = new.checked().map_err(|m| ApiError::new("invalid_input", &m))?;
+        let stored = self.settings.lock().unwrap().clone();
+        let new = new.checked().and_then(|n| n.with_password_of(&stored)).map_err(|m| ApiError::new("invalid_input", &m))?;
         if self.wants_off_limits(&new) {
             return Err(ApiError::off_limits());
         }
