@@ -1,5 +1,6 @@
 import { api, type GuardStatus, type LimitsStatus, type Settings, type TorrentDetails } from "../api";
 import { chosenLanguage, setLanguage, t, td } from "../i18n.svelte";
+import { mergeLines } from "../drafts";
 import { settingsSaver, type Patch } from "../settingsSaver";
 
 function remembered<T extends string | number | boolean>(key: string, fallback: T): T {
@@ -51,7 +52,8 @@ class Ui {
 
   addOpen = $state(false);
   draftMagnets = $state("");
-  draftFiles = $state<DraftFile[]>([]);
+  // Raw: deep state turns every byte of a .torrent into a proxy, which freezes the window for large files.
+  draftFiles = $state.raw<DraftFile[]>([]);
 
   removeTarget = $state<{ id: string; name: string } | null>(null);
   settingsOpen = $state(false);
@@ -111,8 +113,9 @@ class Ui {
   detailView = $state<{ title: string; text: string } | null>(null);
 
   openAdd(magnets = "", files: DraftFile[] = []) {
-    this.draftMagnets = magnets;
-    this.draftFiles = files;
+    // Sources opened while the dialog is up join what it holds.
+    this.draftMagnets = this.addOpen ? mergeLines(this.draftMagnets, magnets) : magnets;
+    this.draftFiles = this.addOpen ? [...this.draftFiles, ...files] : files;
     this.addOpen = true;
   }
 

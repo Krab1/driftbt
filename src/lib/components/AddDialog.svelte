@@ -1,6 +1,7 @@
 <script lang="ts">
   import { t as tr, tn } from "../i18n.svelte";
   import { api, type AddInput, type TorrentPreview } from "../api";
+  import { linesLeft } from "../drafts";
   import { formatBytes } from "../../format";
   import { torrents } from "../stores/torrents.svelte";
   import { ui, errorText, errorDetail, type DraftFile } from "../stores/ui.svelte";
@@ -8,8 +9,6 @@
   import FileTree from "./FileTree.svelte";
   import Icon from "./Icon.svelte";
 
-  let magnets = $state(ui.draftMagnets);
-  let files = $state<DraftFile[]>([...ui.draftFiles]);
   let error = $state("");
   /** Technical text behind `error` or `previewError`, shown by the More details button. */
   let more = $state("");
@@ -19,10 +18,10 @@
   const categories = $derived(ui.settings?.categories ?? []);
   const savePath = $derived(categories.find((c) => c.name === category)?.save_path ?? ui.settings?.download_dir ?? "…");
 
-  const magnetLines = $derived(magnets.split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
+  const magnetLines = $derived(ui.draftMagnets.split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
   const lineInput = (l: string, only_files?: number[]): AddInput =>
     /^https?:\/\//i.test(l) ? { kind: "url", value: l, only_files } : { kind: "magnet", value: l, only_files };
-  const count = $derived(magnetLines.length + files.length);
+  const count = $derived(magnetLines.length + ui.draftFiles.length);
 
   // Preview: only when exactly one source is present; stale answers are dropped.
   let preview = $state<TorrentPreview | null>(null);
@@ -31,7 +30,7 @@
   let selected = $state(new Set<number>());
 
   const single = $derived<AddInput | null>(
-    count !== 1 ? null : magnetLines.length ? lineInput(magnetLines[0]) : { kind: "file", bytes: files[0].bytes },
+    count !== 1 ? null : magnetLines.length ? lineInput(magnetLines[0]) : { kind: "file", bytes: ui.draftFiles[0].bytes },
   );
 
   $effect(() => {
@@ -73,7 +72,7 @@
   async function pickFiles(list: FileList | null) {
     if (!list) return;
     const added = await Promise.all([...list].map(async (f) => ({ name: f.name, bytes: [...new Uint8Array(await f.arrayBuffer())] })));
-    files = [...files, ...added];
+    ui.draftFiles = [...ui.draftFiles, ...added];
     error = "";
   }
 
@@ -96,16 +95,19 @@
     more = "";
     const only = preview && !allSelected ? [...selected] : undefined;
     let added = 0;
-    const failedMagnets: string[] = [];
-    const failedFiles: DraftFile[] = [];
+    // What is sent now: anything that arrives while adding stays in the dialog.
+    const lines = magnetLines;
+    const files = ui.draftFiles;
+    const addedLines: string[] = [];
+    const addedFiles = new Set<DraftFile>();
     let firstError = "";
     let firstDetail = "";
-    for (const m of magnetLines) {
+    for (const m of lines) {
       try {
         await api.add(lineInput(m, only), category || null);
         added++;
+        addedLines.push(m);
       } catch (e) {
-        failedMagnets.push(m);
         if (!firstError) [firstError, firstDetail] = [errorText(e), errorDetail(e) ?? ""];
       }
     }
@@ -113,8 +115,8 @@
       try {
         await api.add({ kind: "file", bytes: f.bytes, only_files: only }, category || null);
         added++;
+        addedFiles.add(f);
       } catch (e) {
-        failedFiles.push(f);
         if (!firstError) [firstError, firstDetail] = [`${f.name}: ${errorText(e)}`, errorDetail(e) ?? ""];
       }
     }
@@ -123,29 +125,26 @@
       await torrents.refresh();
       ui.toast(tn("Torrent added", "{n} torrents added", added));
     }
-    if (firstError) {
-      magnets = failedMagnets.join("\n");
-      files = failedFiles;
-      error = firstError;
-      more = firstDetail;
-    } else {
-      ui.addOpen = false;
-    }
+    ui.draftMagnets = linesLeft(ui.draftMagnets, addedLines);
+    ui.draftFiles = ui.draftFiles.filter((f) => !addedFiles.has(f));
+    error = firstError;
+    more = firstDetail;
+    if (!firstError && !count) ui.addOpen = false;
   }
 </script>
 
 <Dialog title={tr("Add torrent")} keep onclose={() => (ui.addOpen = false)}>
   <label class="field">
     <span>{tr("Magnet links or .torrent addresses, one per line")}</span>
-    <textarea rows="3" placeholder={tr("magnet:?xt=urn:btih:…")} bind:value={magnets} oninput={() => (error = "")}></textarea>
+    <textarea rows="3" placeholder={tr("magnet:?xt=urn:btih:…")} bind:value={ui.draftMagnets} oninput={() => (error = "")}></textarea>
   </label>
 
   <div class="field">
     <span>{tr("Torrent files")}</span>
     <div class="files">
-      {#each files as f, i (f.name + i)}
+      {#each ui.draftFiles as f, i (f.name + i)}
         <div class="chip"><Icon name="file" size={14} /><span class="fn">{f.name}</span>
-          <button class="btn ghost icon" aria-label={tr("Remove {name}", { name: f.name })} onclick={() => (files = files.filter((_, j) => j !== i))}><Icon name="x" size={14} /></button>
+          <button class="btn ghost icon" aria-label={tr("Remove {name}", { name: f.name })} onclick={() => (ui.draftFiles = ui.draftFiles.filter((_, j) => j !== i))}><Icon name="x" size={14} /></button>
         </div>
       {/each}
       <button class="btn" onclick={() => picker?.click()}><Icon name="plus" />{tr("Choose files")}</button>
