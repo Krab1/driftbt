@@ -1509,6 +1509,14 @@ fn id_of(h: &ManagedTorrent) -> TorrentId {
     TorrentId(h.info_hash().as_string())
 }
 
+/// The picked files that something was downloaded of, so they have to be on the disk. Not known (none) while the torrent is
+/// being checked or has failed.
+fn downloaded(h: &ManagedTorrent) -> Vec<PathBuf> {
+    let (had, picked) = (h.stats().file_progress, h.only_files());
+    let is_there = |i: usize| had.get(i).is_some_and(|n| *n > 0) && picked.as_ref().is_none_or(|p| p.contains(&i));
+    h.with_metadata(|m| m.file_infos.iter().enumerate().filter(|(i, f)| !f.attrs.padding && is_there(*i)).map(|(_, f)| f.relative_filename.clone()).collect()).unwrap_or_default()
+}
+
 fn stats_of(h: &ManagedTorrent) -> TorrentStats {
     stats_from(h, &h.stats())
 }
@@ -1761,6 +1769,9 @@ impl TorrentEngine for RqbitEngine {
             Ok(f) => f,
             Err(e) => return carry_on(failed(e)).await,
         };
+        if let Some(f) = downloaded(&h).into_iter().find(|d| files.iter().all(|(f, _)| f != d)) {
+            return carry_on(EngineError::Backend(format!("{} is missing from {}", f.display(), from.display()))).await;
+        }
         let mut mv = Move { torrent: saved, to, files, moved: false };
         let file = self.persistence_dir().map(|d| move_file(&d, &mv.torrent.hash));
         let write_down = |mv: &Move| file.as_ref().map_or(Ok(()), |f| mv.save(f));
@@ -2928,6 +2939,23 @@ mod tests {
         let again = RqbitEngine::new(cfg).await.unwrap();
         assert_album_in(&again, &id, &root, &dest.join("album")).await;
         again.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A file that was downloaded and isn't there any more stops a move: moved without it, it would be fetched again.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_move_is_refused_when_a_downloaded_file_is_missing() {
+        let root = scratch("move-missing");
+        let (_, engine, id) = saved_album(&root).await;
+        let from = root.join("dl/album");
+        std::fs::rename(from.join("b.bin"), root.join("b.bin")).unwrap();
+        let r = engine.relocate(&id, &root.join("done")).await;
+        assert!(r.as_ref().is_err_and(|e| e.to_string().contains("b.bin")), "{r:?}");
+        assert!(from.join("a.bin").exists() && !root.join("done/album").exists(), "nothing has moved");
+        std::fs::rename(root.join("b.bin"), from.join("b.bin")).unwrap();
+        assert_album_in(&engine, &id, &root, &from).await;
+        engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 

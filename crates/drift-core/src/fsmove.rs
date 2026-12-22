@@ -17,13 +17,13 @@ pub struct MoveFailed {
 pub type Item = (PathBuf, u64);
 
 /// Those of `rels` that are in `from`. A file the torrent hasn't created yet (unselected, not downloaded) isn't there to
-/// move.
+/// move; with the drive or share of `from` away nobody can tell, and that is an error.
 pub fn present(from: &Path, rels: &[PathBuf]) -> io::Result<Vec<Item>> {
     let mut found = Vec::new();
     for r in rels {
         match std::fs::metadata(from.join(r)) {
             Ok(m) => found.push((r.clone(), m.len())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound && reachable(from) => {}
             Err(e) => return Err(e),
         }
     }
@@ -456,6 +456,16 @@ pub(crate) mod tests {
         put(&to.join("album/b.bin"), "b");
         settle(&from, &to, &[gone, ("album/b.bin".into(), 1)], false).unwrap();
         assert!(from.join("album/b.bin").exists(), "the others are still put back");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// Files that can't be looked at are not files that were never made: such a move would "succeed" with nothing moved.
+    #[cfg(windows)]
+    #[test]
+    fn with_the_source_drive_away_there_is_nothing_to_list() {
+        assert!(present(&absent_drive().join("x"), &["a.bin".into()]).is_err());
+        let root = scratch("listed");
+        assert!(present(&root.join("not made yet"), &["a.bin".into()]).unwrap().is_empty());
         std::fs::remove_dir_all(root).ok();
     }
 
