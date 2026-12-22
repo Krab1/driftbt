@@ -321,10 +321,10 @@ fn main() {
                         for t in completions(prev.iter().map(|v| &v.stats), list.iter().map(|v| &v.stats)) {
                             let _ = handle.emit("completed", Completed { id: t.id.clone(), name: t.name.clone() });
                             if playlists {
-                                let (engine, id) = (state.engine.clone(), t.id.clone());
+                                let (manager, engine, id) = (state.manager.clone(), state.engine.clone(), t.id.clone());
                                 tauri::async_runtime::spawn(async move {
                                     // Quietly does nothing for torrents without several media files.
-                                    let _ = commands::write_playlist(engine.as_ref(), &id).await;
+                                    let _ = drift_core::service::playlist_on_complete(&manager, engine.as_ref(), &id).await;
                                 });
                             }
                             let focused = handle.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false);

@@ -248,6 +248,15 @@ fn registry_error(e: crate::plugins::registry::RegistryError) -> ApiError {
     ApiError::new("plugin", &e.to_string())
 }
 
+/// `write_playlist` for a torrent that has just finished: once "move when finished" is done with it, so the playlist is
+/// next to the files and nothing appears in a folder that is being emptied.
+pub async fn playlist_on_complete(manager: &Manager, engine: &dyn TorrentEngine, id: &TorrentId) -> Result<Option<PathBuf>, EngineError> {
+    while manager.is_moving(id) {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    write_playlist(engine, id).await
+}
+
 /// Writes `<save folder>/<name>.m3u8` for a multi-file torrent, or `<name> (Drift).m3u8` when that name belongs
 /// to something else: nothing is ever written over. Returns the path, or `None` when the torrent has fewer than
 /// two video/audio files.
@@ -284,6 +293,40 @@ mod tests {
     use super::*;
     use crate::engine::fake::FakeEngine;
     use crate::model::{AddRequest, AddSource};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_playlist_of_a_finished_torrent_goes_to_the_folder_it_is_moved_to() {
+        let root = std::env::temp_dir().join(format!("drift-playlist-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (old, new) = (root.join("old"), root.join("new"));
+        std::fs::create_dir_all(&old).unwrap();
+        let engine = Arc::new(FakeEngine::new());
+        let settings = Arc::new(std::sync::Mutex::new(Settings { move_on_complete: Some(new.clone()), ..Default::default() }));
+        let manager = Arc::new(Manager::new(engine.clone(), Arc::new(crate::library::MemoryMetaStore::default()), settings));
+        let id = manager.add(AddRequest::new(AddSource::Magnet("2".repeat(40))), None, vec![]).await.unwrap();
+        engine.set_content(&id, "Album", &["01.mp3", "02.mp3"], &old);
+        manager.tick().await.unwrap();
+        engine.advance(&id, u64::MAX / 2);
+        manager.tick().await.unwrap();
+        assert!(manager.is_moving(&id));
+
+        engine.hold_moves(true);
+        let writing = tokio::spawn({
+            let (manager, engine, id) = (manager.clone(), engine.clone(), id.clone());
+            async move { playlist_on_complete(&manager, engine.as_ref(), &id).await }
+        });
+        let moving = tokio::spawn({
+            let manager = manager.clone();
+            async move { manager.run_pending_moves().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        engine.hold_moves(false);
+        moving.await.unwrap();
+        let path = tokio::time::timeout(std::time::Duration::from_secs(10), writing).await.unwrap().unwrap().unwrap();
+        assert_eq!(path, Some(new.join("Album.m3u8")));
+        assert_eq!(std::fs::read_dir(&old).unwrap().count(), 0, "nothing is left behind in the old folder");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[tokio::test]
     async fn a_playlist_never_overwrites_a_file_that_is_already_there() {

@@ -13,7 +13,7 @@ use drift_core::library::JsonMetaStore;
 use drift_core::manager::{GuardStatus, Manager, SharedSettings};
 use drift_core::netctl::{self, IpFilterService, NetControl};
 use drift_core::search::config::Secrets;
-use drift_core::service::{write_playlist, Service};
+use drift_core::service::{playlist_on_complete, Service};
 use drift_core::settings::{JsonFileStore, SettingsStore};
 use drift_server::{router, Event, Shared};
 use tokio::sync::broadcast;
@@ -156,7 +156,7 @@ async fn run() -> Result<(), String> {
 
     // Snapshots every 2 s (1 s while somebody is listening), completion detection and playlists.
     {
-        let (tx, settings, engine) = (tx.clone(), settings.clone(), engine.clone());
+        let (tx, settings, engine, playlist_manager) = (tx.clone(), settings.clone(), engine.clone(), manager.clone());
         let mut prev: Vec<drift_core::model::TorrentView> = Vec::new();
         tokio::spawn(drift_core::ticker::run(
             manager.clone(),
@@ -172,9 +172,9 @@ async fn run() -> Result<(), String> {
                         s.media_player && s.playlist_on_complete
                     };
                     if playlists {
-                        let (engine, id) = (engine.clone(), t.id.clone());
+                        let (manager, engine, id) = (playlist_manager.clone(), engine.clone(), t.id.clone());
                         tokio::spawn(async move {
-                            let _ = write_playlist(engine.as_ref(), &id).await;
+                            let _ = playlist_on_complete(&manager, engine.as_ref(), &id).await;
                         });
                     }
                 }
