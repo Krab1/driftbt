@@ -66,7 +66,7 @@ Remove-Item "target\release\bundle\nsis\$exeName.sig" -ErrorAction SilentlyConti
 $savedKey = $env:TAURI_SIGNING_PRIVATE_KEY
 Remove-Item Env:\TAURI_SIGNING_PRIVATE_KEY -ErrorAction SilentlyContinue
 Remove-Item Env:\TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
-npx tauri signer sign -f $KeyPath '--password=' "target\release\bundle\nsis\$exeName"
+npx tauri signer sign -f $KeyPath '--password=' --app-version $Version "target\release\bundle\nsis\$exeName"
 $signed = $LASTEXITCODE
 $env:TAURI_SIGNING_PRIVATE_KEY = $savedKey
 if ($signed -ne 0) { throw "signing failed" }
@@ -76,6 +76,9 @@ New-Item -ItemType Directory -Force $out | Out-Null
 Copy-Item "target\release\bundle\nsis\$exeName" $out -Force
 Copy-Item "target\release\bundle\nsis\$exeName.sig" $out -Force
 $sig = (Get-Content "$out\$exeName.sig" -Raw).Trim()
+# Installed copies refuse an update whose signature doesn't name its version (requireSignedVersion in tauri.conf.json).
+$signedFor = [regex]::Match([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($sig)), '(?m)^trusted comment:.*\tversion:([^\t\r\n]+)').Groups[1].Value
+if ($signedFor -ne $Version) { throw "the signature is for version '$signedFor', not $Version; installed copies would refuse this update" }
 $base = if ($BaseUrl) { $BaseUrl.TrimEnd('/') } else { "https://github.com/$Repo/releases/download/v$Version" }
 $manifest = [ordered]@{
   version  = $Version
