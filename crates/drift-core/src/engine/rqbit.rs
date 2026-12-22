@@ -6,9 +6,8 @@ use std::net::{Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -23,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{EngineError, OpenFile, Result, TorrentEngine};
 use crate::errors::plain_error;
-use crate::fsmove;
+use crate::fsmove::{self, Settled, Side};
 use crate::model::*;
 
 #[derive(Clone)]
@@ -71,9 +70,11 @@ pub struct RqbitEngine {
     rebuild: tokio::sync::RwLock<()>,
     /// One at a time: a move, or finishing the ones that were cut short. Its holder is the only one to act on the notes in
     /// `<persistence_dir>/moves`.
-    moves: tokio::sync::Mutex<()>,
-    /// A move is still to be finished and its torrent is not in the session: `list` tries again.
-    unfinished: AtomicBool,
+    moves: Arc<tokio::sync::Mutex<()>>,
+    /// Something of a move is still to be done, and `list` tries again from this moment on.
+    unfinished: Mutex<Option<Instant>>,
+    /// The files of the unfinished moves being put right in the background, for `list` to do the rest.
+    settling: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Settling>>>,
     geo: crate::geoip::GeoIp,
 }
 
@@ -99,7 +100,20 @@ struct Move {
     files: Vec<fsmove::Item>,
     /// Every file is whole in `to`, so that is where the torrent is now.
     moved: bool,
+    /// The torrent is back in the session and runs in `to`. Only an original that couldn't be deleted is left.
+    #[serde(default)]
+    only_spares: bool,
 }
+
+/// A move from its note: where the note is, and how far its files are.
+type Found = (PathBuf, Move, std::io::Result<Settled>);
+
+/// What the background part of finishing moves gives back: `moves`, still held, what `Move::unfinished` found, and how long
+/// that took.
+type Settling = (tokio::sync::OwnedMutexGuard<()>, (Vec<Found>, bool), Duration);
+
+/// How long until an original that is in use is looked at again. A torrent that is out of the list is tried at every tick.
+const SPARE_PAUSE: Duration = Duration::from_secs(60);
 
 fn move_file(persistence_dir: &Path, hash: &str) -> PathBuf {
     persistence_dir.join("moves").join(format!("{hash}.json"))
@@ -187,9 +201,25 @@ impl Move {
         }
     }
 
-    /// The moves that were not finished, with the files of each put on the side that counts. The flag is false if that
-    /// didn't work. One that makes no sense is left alone; the second flag says that one is locked right now.
-    fn unfinished(persistence_dir: &Path) -> (Vec<(PathBuf, Move, bool)>, bool) {
+    /// For a torrent that is in the session where it belongs: nothing is left but perhaps an original to delete. Says how
+    /// long to wait before trying that.
+    fn torrent_is_back(mut self, file: &Path, settled: Settled) -> Option<Duration> {
+        if settled == Settled::Done {
+            Self::drop_file(file);
+            return None;
+        }
+        if !self.only_spares {
+            self.only_spares = true;
+            if let Err(e) = self.save(file) {
+                eprintln!("couldn't write {}: {e}", file.display());
+            }
+        }
+        Some(SPARE_PAUSE)
+    }
+
+    /// The moves that were not finished, with the files of each put on the side that counts (see `fsmove::settle`, also for
+    /// `quick`). One that makes no sense is left alone; the flag says that one is locked right now.
+    fn unfinished(persistence_dir: &Path, quick: bool) -> (Vec<Found>, bool) {
         let mut locked = false;
         let dir = match std::fs::read_dir(persistence_dir.join("moves")) {
             Ok(d) => d,
@@ -209,11 +239,16 @@ impl Move {
                     eprintln!("{} is not a move of Drift's, leaving it alone: {why}", file.display());
                     return None;
                 }
-                let settled = fsmove::settle(&mv.torrent.output, &mv.to, &mv.files, mv.moved);
+                let side = match (mv.moved, mv.only_spares) {
+                    (true, true) => Side::InUse,
+                    (true, false) => Side::New,
+                    (false, _) => Side::Old,
+                };
+                let settled = fsmove::settle(&mv.torrent.output, &mv.to, &mv.files, side, quick);
                 if let Err(e) = &settled {
                     eprintln!("a move of {} is still unfinished: {e}", mv.torrent.hash);
                 }
-                Some((file, mv, settled.is_ok()))
+                Some((file, mv, settled))
             })
             .collect();
         (moves, locked)
@@ -1281,15 +1316,25 @@ async fn add_back(session: &Arc<Session>, link: &Link, s: &Saved, folder: &Path,
 }
 
 /// Second half of finishing moves (the first is `Move::unfinished`): each torrent is in the session, at the folder its
-/// files are in. Says whether something is still left to do.
+/// files are in. If something is still left to do, says how long to wait before that.
 #[cfg_attr(not(windows), allow(unused_variables))]
-async fn finish_moves(session: &Arc<Session>, link: &Link, (moves, mut left): (Vec<(PathBuf, Move, bool)>, bool), tries: u32) -> bool {
+async fn finish_moves(session: &Arc<Session>, link: &Link, (moves, locked): (Vec<Found>, bool), tries: u32) -> Option<Duration> {
+    let now = Some(Duration::ZERO);
+    let mut left = if locked { now } else { None };
     for (file, mv, settled) in moves {
+        // The torrent was removed since the note was read, or is back already.
+        if !file.exists() {
+            continue;
+        }
+        if mv.only_spares {
+            left = sooner(left, mv.torrent_is_back(&file, settled.unwrap_or(Settled::SpareLeft)));
+            continue;
+        }
         let Ok(hash) = parse_hash(&mv.torrent.hash) else { continue };
         let key = TorrentIdOrHash::Hash(hash);
         if let Some(h) = session.get(key) {
-            if settled && h.output_folder() == mv.folder() {
-                Move::drop_file(&file);
+            if let (Ok(s), true) = (&settled, h.output_folder() == mv.folder()) {
+                left = sooner(left, mv.torrent_is_back(&file, *s));
                 continue;
             }
             // Its saved entry is from before the move. Not left running either while its files are in two places: it
@@ -1300,35 +1345,37 @@ async fn finish_moves(session: &Arc<Session>, link: &Link, (moves, mut left): (V
         }
         #[cfg(windows)]
         link.forget(&hash);
-        if !settled {
-            left = true;
+        let Ok(settled) = settled else {
+            left = now;
             continue;
-        }
+        };
         match add_back(session, link, &mv.torrent, mv.folder(), tries).await {
-            Ok(()) => Move::drop_file(&file),
+            Ok(()) => left = sooner(left, mv.torrent_is_back(&file, settled)),
             Err(e) => {
                 eprintln!("couldn't add {} back after its move: {e}", mv.torrent.hash);
-                left = true;
+                left = now;
             }
         }
     }
     left
 }
 
-/// `Move::unfinished` off the async threads.
-async fn settle_moves(persistence_dir: PathBuf) -> (Vec<(PathBuf, Move, bool)>, bool) {
-    // If it panicked nothing was finished, so something is still left.
-    tokio::task::spawn_blocking(move || Move::unfinished(&persistence_dir)).await.unwrap_or_else(|_| (Vec::new(), true))
+fn sooner(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+    a.into_iter().chain(b).min()
 }
 
 const ADD_TRIES: u32 = 4;
 
-/// The flag says that a move is still unfinished (see `RqbitEngine::unfinished`).
+/// With how long to wait before finishing the moves that are left, if any (see `RqbitEngine::unfinished`).
 /// Without `may_finish` a move is under way right now: its torrent is in no session, and it adds that to the new one itself.
-async fn build_session(cfg: &RqbitConfig, may_finish: bool) -> Result<(Arc<Session>, Link, bool)> {
+async fn build_session(cfg: &RqbitConfig, may_finish: bool) -> Result<(Arc<Session>, Link, Option<Duration>)> {
     // Before the session looks at any file.
     let moves = match &cfg.persistence_dir {
-        Some(dir) if may_finish => settle_moves(dir.clone()).await,
+        Some(dir) if may_finish => {
+            let dir = dir.clone();
+            // Quick: the app has no window until this is done. If it panicked nothing was finished, so something is left.
+            tokio::task::spawn_blocking(move || Move::unfinished(&dir, true)).await.unwrap_or_else(|_| (Vec::new(), true))
+        }
         Some(_) => (Vec::new(), true),
         None => Default::default(),
     };
@@ -1369,7 +1416,8 @@ impl RqbitEngine {
             limits: Mutex::new(Limits::default()),
             rebuild: Default::default(),
             moves: Default::default(),
-            unfinished: AtomicBool::new(unfinished),
+            unfinished: Mutex::new(unfinished.map(|wait| Instant::now() + wait)),
+            settling: Default::default(),
             geo: crate::geoip::GeoIp::embedded(),
         })
     }
@@ -1457,9 +1505,44 @@ impl RqbitEngine {
         }
     }
 
+    /// Something is left to do for a move after `wait`, besides what is already planned.
+    fn finish_later(&self, wait: Duration) {
+        let at = Instant::now() + wait;
+        let mut next = self.unfinished.lock().unwrap();
+        *next = Some(next.map_or(at, |n| n.min(at)));
+    }
+
+    /// One step of finishing the moves that are left: files that have to be read or copied are dealt with in the background, so
+    /// this never takes long.
+    async fn finish_step(&self) {
+        let Ok(mut settling) = self.settling.try_lock() else { return };
+        let Some(task) = settling.as_mut() else {
+            let due = self.unfinished.lock().unwrap().is_some_and(|at| at <= Instant::now());
+            if let (true, Some(dir), Ok(no_other)) = (due, self.persistence_dir(), self.moves.clone().try_lock_owned()) {
+                *settling = Some(tokio::task::spawn_blocking(move || {
+                    let began = Instant::now();
+                    let found = Move::unfinished(&dir, false);
+                    (no_other, found, began.elapsed())
+                }));
+            }
+            return;
+        };
+        if !task.is_finished() {
+            return;
+        }
+        // Written, although no session is replaced: a torrent removed right now must not be added back.
+        let Ok(_alone) = self.rebuild.try_write() else { return };
+        let done = task.await;
+        *settling = None;
+        let Ok((_no_other, found, took)) = done else { return };
+        let left = finish_moves(&self.session(), &self.link(), found, 1).await;
+        // Trying again can mean reading the same big files again: not all the time.
+        *self.unfinished.lock().unwrap() = left.map(|wait| Instant::now() + wait.max(took * 10));
+    }
+
     fn being_moved(&self, id: &TorrentId) -> bool {
         // A note that makes no sense stays on disk for good, so the file alone doesn't mean it.
-        let busy = self.unfinished.load(Ordering::Relaxed) || self.moves.try_lock().is_err();
+        let busy = self.unfinished.lock().unwrap().is_some() || self.moves.try_lock().is_err();
         busy && self.persistence_dir().is_some_and(|d| move_file(&d, &id.0).exists())
     }
 
@@ -1659,12 +1742,7 @@ impl TorrentEngine for RqbitEngine {
     }
 
     async fn list(&self) -> Result<Vec<TorrentStats>> {
-        if self.unfinished.load(Ordering::Relaxed) {
-            if let (Ok(_no_other), Ok(_alone), Some(dir)) = (self.moves.try_lock(), self.rebuild.try_write(), self.persistence_dir()) {
-                let left = finish_moves(&self.session(), &self.link(), settle_moves(dir).await, 1).await;
-                self.unfinished.store(left, Ordering::Relaxed);
-            }
-        }
+        self.finish_step().await;
         Ok(self.session().with_torrents(|it| it.map(|(_, h)| stats_of(h)).collect()))
     }
 
@@ -1796,7 +1874,7 @@ impl TorrentEngine for RqbitEngine {
         if let Some(f) = downloaded(&h).into_iter().find(|d| files.iter().all(|(f, _)| f != d)) {
             return carry_on(EngineError::Backend(format!("{} is missing from {}", f.display(), from.display()))).await;
         }
-        let mv = Move { torrent: saved, to, files, moved: false };
+        let mv = Move { torrent: saved, to, files, moved: false, only_spares: false };
         let file = self.persistence_dir().map(|d| move_file(&d, &mv.torrent.hash));
         if let Err(e) = mv.save_to(file.as_deref()) {
             return carry_on(failed(e)).await;
@@ -1826,7 +1904,7 @@ impl TorrentEngine for RqbitEngine {
             Ok(r) => r,
             Err(e) => {
                 // It panicked. What the note says is still true.
-                self.unfinished.store(true, Ordering::Relaxed);
+                self.finish_later(Duration::ZERO);
                 return Err(backend(e));
             }
         };
@@ -1834,20 +1912,24 @@ impl TorrentEngine for RqbitEngine {
         let (session, link) = (self.session(), self.link());
         if result.as_ref().is_err_and(|e| !e.restored) && file.is_some() {
             // Some files are still on the other side. `list` keeps trying to bring them back, and then the torrent.
-            self.unfinished.store(true, Ordering::Relaxed);
+            self.finish_later(Duration::ZERO);
         } else {
             match (add_back(&session, &link, &mv.torrent, mv.folder(), ADD_TRIES).await, &file) {
-                (Ok(()), Some(f)) => Move::drop_file(f),
+                (Ok(()), Some(f)) => {
+                    if let Some(wait) = mv.torrent_is_back(f, *result.as_ref().unwrap_or(&Settled::Done)) {
+                        self.finish_later(wait);
+                    }
+                }
                 (Ok(()), None) => {}
                 // The files are where they should be and the torrent is written down: `list` adds it as soon as it can.
                 (Err(e), Some(_)) => {
                     eprintln!("couldn't add {} back after its move, trying again: {e}", id.0);
-                    self.unfinished.store(true, Ordering::Relaxed);
+                    self.finish_later(Duration::ZERO);
                 }
                 (Err(e), None) => return Err(e),
             }
         }
-        result.map_err(|e| failed(e.error))
+        result.map(drop).map_err(|e| failed(e.error))
     }
 
     async fn set_files(&self, id: &TorrentId, selected: Vec<usize>) -> Result<()> {
@@ -1927,7 +2009,7 @@ impl TorrentEngine for RqbitEngine {
                 Self::apply_limits(&restored, *self.limits.lock().unwrap());
                 *self.session.write().unwrap() = restored;
                 *self.link.lock().unwrap() = link;
-                self.unfinished.store(unfinished, Ordering::Relaxed);
+                *self.unfinished.lock().unwrap() = unfinished.map(|wait| Instant::now() + wait);
                 return Err(e);
             }
         };
@@ -1935,7 +2017,7 @@ impl TorrentEngine for RqbitEngine {
         *self.session.write().unwrap() = session;
         *self.link.lock().unwrap() = link;
         *self.cfg.lock().unwrap() = new_cfg;
-        self.unfinished.store(unfinished, Ordering::Relaxed);
+        *self.unfinished.lock().unwrap() = unfinished.map(|wait| Instant::now() + wait);
         Ok(())
     }
 
@@ -2916,6 +2998,16 @@ mod tests {
         std::fs::OpenOptions::new().read(true).share_mode(0).open(root.join("state/session.json")).unwrap()
     }
 
+    /// Has `list` finish the moves it can, without the wait between two tries.
+    #[cfg(windows)]
+    async fn try_again_now(engine: &RqbitEngine) {
+        for _ in 0..100 {
+            engine.finish_later(Duration::ZERO);
+            engine.list().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// The torrent is in the list, complete, in `folder`, with both files whole; and saved exactly once.
     #[cfg(windows)]
     async fn assert_album_in(engine: &RqbitEngine, id: &TorrentId, root: &Path, folder: &Path) {
@@ -3065,7 +3157,7 @@ mod tests {
         let moving = engine.moves.lock().await;
         let torrent = engine.saved(&id).unwrap();
         let bytes = base64::prelude::BASE64_STANDARD.decode(&torrent.torrent).unwrap();
-        let mv = Move { files: fsmove::present(&from, &torrent.files).unwrap(), torrent, to: to.clone(), moved: false };
+        let mv = Move { files: fsmove::present(&from, &torrent.files).unwrap(), torrent, to: to.clone(), moved: false, only_spares: false };
         engine.remove(&id, false).await.unwrap();
         mv.save(&move_file(&root.join("state"), &id.0)).unwrap();
         std::fs::create_dir_all(&to).unwrap();
@@ -3086,6 +3178,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// An original that is in use when its copy is done is not forgotten: it goes once nobody uses it. The torrent runs at the
+    /// new place all the while.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_original_in_use_is_deleted_after_the_move_when_it_is_free() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = scratch("spare");
+        let (cfg, engine, id) = saved_album(&root).await;
+        let (spare, to) = (root.join("dl/album/b.bin"), root.join("done/album"));
+        let note = move_file(&root.join("state"), &id.0);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&spare).unwrap();
+        engine.relocate(&id, &root.join("done")).await.unwrap();
+        assert!(spare.exists() && note.exists(), "it is written down that one is left");
+        assert_eq!(state_after(&engine, &id, 30).await.0, TorrentState::Seeding);
+        engine.shutdown().await;
+        drop(engine);
+
+        let next = RqbitEngine::new(cfg).await.unwrap();
+        let handle = next.handle(&id).unwrap();
+        try_again_now(&next).await;
+        assert!(spare.exists() && note.exists(), "still in use");
+        drop(held);
+        try_again_now(&next).await;
+        assert!(!spare.exists());
+        assert_album_in(&next, &id, &root, &to).await;
+        assert!(Arc::ptr_eq(&handle, &next.handle(&id).unwrap()), "the torrent was left alone");
+        next.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Telling a copy from somebody else's file means reading both. Drift doesn't wait for that when it starts.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn files_are_not_compared_while_drift_starts() {
+        let root = scratch("compare-later");
+        let (cfg, engine, id) = saved_album(&root).await;
+        let (from, to) = (root.join("dl/album"), root.join("done/album"));
+        let torrent = engine.saved(&id).unwrap();
+        let mv = Move { files: fsmove::present(&from, &torrent.files).unwrap(), torrent, to: to.clone(), moved: false, only_spares: false };
+        engine.shutdown().await;
+        drop(engine);
+        std::fs::create_dir_all(&to).unwrap();
+        std::fs::copy(from.join("a.bin"), to.join("a.bin")).unwrap();
+        mv.save(&move_file(&root.join("state"), &id.0)).unwrap();
+        let next = RqbitEngine::new(cfg).await.unwrap();
+        assert!(to.join("a.bin").exists(), "already compared");
+        assert_album_in(&next, &id, &root, &from).await;
+        assert!(!to.join("a.bin").exists(), "and tidied up later");
+        next.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// What a crash in the middle of a move leaves is put right at the next start, before anything is checked.
     #[cfg(windows)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3095,7 +3239,7 @@ mod tests {
             let (cfg, engine, id) = saved_album(&root).await;
             let (from, to) = (root.join("dl/album"), root.join("done/album"));
             let torrent = engine.saved(&id).unwrap();
-            let mv = Move { files: fsmove::present(&from, &torrent.files).unwrap(), torrent, to: to.clone(), moved };
+            let mv = Move { files: fsmove::present(&from, &torrent.files).unwrap(), torrent, to: to.clone(), moved, only_spares: false };
             engine.remove(&id, false).await.unwrap();
             engine.shutdown().await;
             drop(engine);
@@ -3610,7 +3754,7 @@ mod tests {
             let from = root.join("dl/album");
             let torrent = engine.saved(&id).unwrap();
             let to = if away { fsmove::tests::absent_drive().join("album") } else { root.join("done/album") };
-            let mv = Move { files: fsmove::present(&from, &torrent.files).unwrap(), torrent, to, moved: false };
+            let mv = Move { files: fsmove::present(&from, &torrent.files).unwrap(), torrent, to, moved: false, only_spares: false };
             engine.remove(&id, false).await.unwrap();
             engine.shutdown().await;
             drop(engine);
@@ -3645,6 +3789,7 @@ mod tests {
             to: to.to_path_buf(),
             files: vec![(rel.into(), 5)],
             moved: false,
+            only_spares: false,
         };
         let (from, to) = (root.join("from/x"), root.join("to/x"));
         let name = format!("{hash}.json");
@@ -3668,7 +3813,7 @@ mod tests {
             there.iter().for_each(|p| std::fs::write(p, "whole").unwrap());
             let note = state.join("moves").join(file);
             mv.save(&note).unwrap();
-            let (found, locked) = Move::unfinished(&state);
+            let (found, locked) = Move::unfinished(&state, true);
             assert_eq!(found.len(), usize::from(honest), "{what}");
             assert!(!locked && note.exists(), "{what}: it is left alone, and nothing waits for it");
             assert_eq!(there.iter().filter(|p| p.exists()).count(), if honest { 3 } else { 4 }, "{what}: a file was moved");

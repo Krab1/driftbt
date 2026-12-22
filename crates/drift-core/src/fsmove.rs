@@ -13,6 +13,24 @@ pub struct MoveFailed {
     pub restored: bool,
 }
 
+/// Whose files count when a move is brought to its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// The move was not committed: everything goes back.
+    Old,
+    /// It was, and nothing has used the files since.
+    New,
+    /// It was, and the torrent runs in the new folder: only originals that couldn't be deleted are left to do.
+    InUse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settled {
+    Done,
+    /// Every file is where it counts, but an original that was copied can't be deleted now.
+    SpareLeft,
+}
+
 /// A file to move, relative to the torrent's folder, and its length before the move.
 pub type Item = (PathBuf, u64);
 
@@ -45,7 +63,7 @@ fn not_there(to: &Path, rel: &Path) -> io::Result<()> {
 /// Moves each file (see `present`) from `from/<rel>` to `to/<rel>`. Refuses to overwrite anything. `commit` is called when every
 /// file is whole in `to` and before any original that had to be copied is deleted; if it fails, so does the move.
 /// On error nothing has moved (files already moved are moved back).
-pub fn move_files(from: &Path, to: &Path, files: &[Item], commit: impl FnOnce() -> io::Result<()>) -> Result<(), MoveFailed> {
+pub fn move_files(from: &Path, to: &Path, files: &[Item], commit: impl FnOnce() -> io::Result<()>) -> Result<Settled, MoveFailed> {
     let mut started: Vec<Item> = Vec::new();
     let result = files.iter().try_for_each(|(r, _)| not_there(to, r)).and_then(|()| {
         for (r, len) in files {
@@ -57,42 +75,47 @@ pub fn move_files(from: &Path, to: &Path, files: &[Item], commit: impl FnOnce() 
         commit()
     });
     if let Err(error) = result {
-        let undone = settle(from, to, &started, false);
+        let undone = settle(from, to, &started, Side::Old, false);
         if let Err(e) = &undone {
             eprintln!("couldn't put all files back after a failed move: {e}");
         }
         return Err(MoveFailed { error, restored: undone.is_ok() });
     }
-    // Can't fail: at worst an original that was copied is left behind.
-    let _ = settle(from, to, files, true);
-    Ok(())
+    // The move is done: at worst an original that was copied is left behind.
+    Ok(settle(from, to, files, Side::New, false).unwrap_or(Settled::SpareLeft))
 }
 
-/// Ends a move that stopped part way, on the side that counts: `to` if it was committed (`moved`), `from` if not. Doing it
-/// again does no harm. It renames and deletes; only a file that is whole on both sides of a move being undone is read, to
-/// tell a copy from somebody else's file (if it can't be read, both stay). An error means a file is still on the wrong side, or on neither while the
+/// Ends a move that stopped part way, on the side that counts. Doing it again does no harm. It renames and deletes; a file
+/// that is whole on both sides is only read when a move is undone or the torrent has been running since, to tell a copy from
+/// somebody else's file (if it can't be read, both stay). With `quick` no file is read or copied: what needs that is an
+/// error, or a spare that is left, for a later call. An error means a file is still on the wrong side, or on neither while the
 /// drive of one is away; the others are done. A file that is on neither although both drives are there is gone for good, and
-/// not an error. A spare copy that can't be deleted is only logged.
-pub fn settle(from: &Path, to: &Path, files: &[Item], moved: bool) -> io::Result<()> {
+/// not an error. A copy that can't be deleted while undoing is only logged.
+pub fn settle(from: &Path, to: &Path, files: &[Item], side: Side, quick: bool) -> io::Result<Settled> {
     let len = |p: &Path| std::fs::metadata(p).ok().map(|m| m.len());
-    let one = |(r, original): &Item| -> io::Result<()> {
+    let later = |p: &Path| Err(io::Error::new(io::ErrorKind::WouldBlock, format!("{} takes longer", p.display())));
+    let one = |(r, original): &Item| -> io::Result<Settled> {
         let (src, dst) = (from.join(r), to.join(r));
-        if moved {
+        if side == Side::InUse {
+            return Ok(tidy_original(&src, &dst, reachable(from), quick));
+        }
+        if side == Side::New {
             if !dst.try_exists()? {
                 // It was there when the move was noted as done: a power cut has taken the rename back.
                 if len(&part(&dst)) == Some(*original) {
                     std::fs::rename(part(&dst), &dst)?;
                     flush_name(&dst)?;
                 } else if len(&src) == Some(*original) {
+                    if quick {
+                        return later(&src);
+                    }
                     bring(&src, &dst)?;
                 } else if !reachable(to) {
                     return Err(io::Error::new(io::ErrorKind::NotFound, format!("the drive of {} is away", dst.display())));
                 }
             }
-            if len(&src).is_some() && len(&src) == len(&dst) {
-                delete_spare(&src);
-            }
-            return Ok(());
+            let spare = len(&src).is_some() && len(&src) == len(&dst);
+            return Ok(if spare && !delete_spare(&src) { Settled::SpareLeft } else { Settled::Done });
         }
         // An error is not "isn't there": that would put half a copy over the original.
         let empty_stand_in = if src.try_exists()? {
@@ -100,23 +123,26 @@ pub fn settle(from: &Path, to: &Path, files: &[Item], moved: bool) -> io::Result
                 delete_spare(&part(&dst));
             }
             if len(&dst).is_none() {
-                return Ok(());
+                return Ok(Settled::Done);
             }
             if len(&src) == len(&dst) {
                 // The same length is no proof: the move may not have got to this file, and this one was always here.
                 // ponytail: read again on every retry while another file of the move is stuck; remember it if that is ever slow.
+                if quick {
+                    return later(&src);
+                }
                 match same_bytes(&src, &dst) {
-                    Ok(true) => delete_spare(&dst),
+                    Ok(true) => drop(delete_spare(&dst)),
                     Ok(false) => {}
                     // The old folder has its file, which is all the torrent needs: not worth keeping it away for.
                     Err(e) if src.try_exists()? => eprintln!("couldn't compare {} with {}, keeping both: {e}", src.display(), dst.display()),
                     Err(e) => return Err(e),
                 }
-                return Ok(());
+                return Ok(Settled::Done);
             }
             if len(&dst) != Some(*original) {
                 // Not ours: a copy only gets its real name when it is whole. Somebody put it there since.
-                return Ok(());
+                return Ok(Settled::Done);
             }
             // The whole file is in `to`, and something else has taken its old place.
             if len(&src) != Some(0) {
@@ -131,20 +157,24 @@ pub fn settle(from: &Path, to: &Path, files: &[Item], moved: bool) -> io::Result
             if reachable(from) && reachable(to) && !src.try_exists()? && !dst.try_exists()? {
                 // Really gone. Waiting for it would keep the torrent away for good; back in the list it can fetch it again.
                 eprintln!("{} is in neither folder any more", r.display());
-                return Ok(());
+                return Ok(Settled::Done);
             }
             return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} is in neither folder", r.display())));
         }
         if let Some(p) = src.parent() {
             std::fs::create_dir_all(p)?;
         }
-        std::fs::rename(&dst, &src)
+        std::fs::rename(&dst, &src).map(|()| Settled::Done)
     };
-    let mut result = Ok(());
+    let mut result = Ok(Settled::Done);
     for f in files {
-        result = result.and(one(f));
+        result = match (result, one(f)) {
+            (Err(e), _) | (_, Err(e)) => Err(e),
+            (Ok(Settled::Done), r) => r,
+            (left, _) => left,
+        };
     }
-    let left = if moved { from } else { to };
+    let left = if side == Side::Old { to } else { from };
     for (r, _) in files {
         // Tidy up folders the move emptied, never the folder the torrent was saved in.
         let mut dir = left.join(r);
@@ -155,6 +185,26 @@ pub fn settle(from: &Path, to: &Path, files: &[Item], moved: bool) -> io::Result
         }
     }
     result
+}
+
+/// Deletes the original `src` of a copy that has been in use at `dst` since. By now either can be another file, so it only goes
+/// if they are still the same.
+fn tidy_original(src: &Path, dst: &Path, drive_there: bool, quick: bool) -> Settled {
+    let (old, new) = (std::fs::metadata(src).map(|m| m.len()), std::fs::metadata(dst).map(|m| m.len()));
+    let Ok(old) = old else {
+        return if drive_there && !src.exists() { Settled::Done } else { Settled::SpareLeft };
+    };
+    // Renaming it to its own name changes nothing, and is refused for as long as it can't be deleted either: there is no
+    // point in reading it before that.
+    if quick || std::fs::rename(src, src).is_err() {
+        return Settled::SpareLeft;
+    }
+    match new.and_then(|new| Ok(old == new && same_bytes(src, dst)?)) {
+        Ok(true) => drop(delete_spare(src)),
+        Ok(false) => eprintln!("{} is not the same as {} any more, leaving it", src.display(), dst.display()),
+        Err(e) => eprintln!("couldn't compare {} with {}, leaving it: {e}", src.display(), dst.display()),
+    }
+    Settled::Done
 }
 
 /// Whether the drive or share of `folder` is there. The folder itself may not be: a move makes it, and undoing one tidies it.
@@ -197,15 +247,16 @@ fn part(dst: &Path) -> PathBuf {
     name.into()
 }
 
-/// A virus scanner often has a file that was just written, for a moment.
-fn delete_spare(p: &Path) {
+/// Whether it is gone. A virus scanner often has a file that was just written, for a moment.
+fn delete_spare(p: &Path) -> bool {
     for wait in [100, 300, 0] {
         match std::fs::remove_file(p) {
             Err(e) if wait == 0 => eprintln!("couldn't delete the spare copy {}: {e}", p.display()),
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(wait)),
-            Ok(()) => return,
+            Ok(()) => return true,
         }
     }
+    false
 }
 
 /// Puts `src` at `dst`: a rename, or a copy that leaves the original where it is.
@@ -468,7 +519,7 @@ pub(crate) mod tests {
             put(&from.join(name), old);
             put(&if name == "half" { part(&to.join(name)) } else { to.join(name) }, new);
         }
-        assert!(settle(&from, &to, &files, false).is_err(), "one can't be put back over another file");
+        assert!(settle(&from, &to, &files, Side::Old, false).is_err(), "one can't be put back over another file");
         let read = |p: PathBuf| std::fs::read_to_string(p).ok();
         for (name, old, new) in [("emptied", "whole", None), ("replaced", "new", Some("whole")), ("foreign", "whole", Some("somebody's")), ("lookalike", "whole", Some("other")), ("half", "whole", None), ("copied", "whole", None)] {
             assert_eq!((read(from.join(name)).as_deref(), read(to.join(name)).as_deref()), (Some(old), new), "{name}");
@@ -489,7 +540,7 @@ pub(crate) mod tests {
         put(&part(&new.join("tidied")), "whole");
         put(&old.join("renamed"), "whole");
         put(&part(&new.join("half")), "ha");
-        settle(&from, &to, &files, true).unwrap();
+        settle(&from, &to, &files, Side::New, false).unwrap();
         for name in ["copied", "tidied", "renamed"] {
             assert_eq!(std::fs::read_to_string(new.join(name)).ok().as_deref(), Some("whole"), "{name}");
             assert!(!part(&new.join(name)).exists(), "{name}");
@@ -509,9 +560,29 @@ pub(crate) mod tests {
         put(&from.join("a.bin"), "a");
         put(&to.join("a.bin"), "a");
         let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(to.join("a.bin")).unwrap();
-        settle(&from, &to, &[("a.bin".into(), 1)], false).unwrap();
+        settle(&from, &to, &[("a.bin".into(), 1)], Side::Old, false).unwrap();
         drop(held);
         assert!(from.join("a.bin").exists() && to.join("a.bin").exists());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// Long after the move, a file at the old place only goes if it is still the original of the copy, and not in a hurry.
+    #[test]
+    fn an_original_left_behind_is_only_deleted_while_it_is_the_same_file() {
+        let root = scratch("in-use");
+        let (from, to) = (root.join("from"), root.join("to"));
+        let files: Vec<Item> = ["same", "other", "longer", "alone", "gone"].iter().map(|n| (PathBuf::from(n), 5)).collect();
+        for (name, old, new) in [("same", "whole", "whole"), ("other", "whole", "wh0le"), ("longer", "whole", "whole+")] {
+            put(&from.join(name), old);
+            put(&to.join(name), new);
+        }
+        put(&from.join("alone"), "whole");
+        assert_eq!(settle(&from, &to, &files, Side::InUse, true).unwrap(), Settled::SpareLeft);
+        assert!(from.join("same").exists(), "not read yet");
+        assert_eq!(settle(&from, &to, &files, Side::InUse, false).unwrap(), Settled::Done);
+        assert!(!from.join("same").exists() && to.join("same").exists());
+        assert!(["other", "longer", "alone"].iter().all(|n| from.join(n).exists()));
+        assert!(!to.join("alone").exists(), "a file deleted from the torrent's folder does not come back");
         std::fs::remove_dir_all(root).ok();
     }
 
@@ -521,9 +592,9 @@ pub(crate) mod tests {
         let root = scratch("neither");
         let (from, to) = (root.join("from"), root.join("to"));
         let gone: Item = ("album/cd1/gone.bin".into(), 5);
-        settle(&from, &to, std::slice::from_ref(&gone), false).expect("neither folder is there yet, but the drive is");
+        settle(&from, &to, std::slice::from_ref(&gone), Side::Old, false).expect("neither folder is there yet, but the drive is");
         put(&to.join("album/b.bin"), "b");
-        settle(&from, &to, &[gone, ("album/b.bin".into(), 1)], false).unwrap();
+        settle(&from, &to, &[gone, ("album/b.bin".into(), 1)], Side::Old, false).unwrap();
         assert!(from.join("album/b.bin").exists(), "the others are still put back");
         std::fs::remove_dir_all(root).ok();
     }
@@ -546,10 +617,10 @@ pub(crate) mod tests {
         let away = absent_drive().join("x");
         let files: [Item; 2] = [("gone.bin".into(), 5), ("b.bin".into(), 1)];
         for (from, to) in [(&root, &away), (&away, &root)] {
-            assert_eq!(settle(from, to, &files[..1], false).unwrap_err().kind(), io::ErrorKind::NotFound);
+            assert_eq!(settle(from, to, &files[..1], Side::Old, false).unwrap_err().kind(), io::ErrorKind::NotFound);
         }
         put(&root.join("b.bin"), "b");
-        assert!(settle(&root, &away, &files, false).is_err());
+        assert!(settle(&root, &away, &files, Side::Old, false).is_err());
         assert!(root.join("b.bin").exists());
         std::fs::remove_dir_all(root).ok();
     }
