@@ -77,6 +77,9 @@ impl From<crate::engine::EngineError> for ApiError {
                 if raw.contains(crate::engine::OWN_FOLDER) {
                     return Self::new("engine", "Drift keeps its own data in that folder. Choose another one.").with_detail(raw);
                 }
+                if raw.contains(crate::engine::OLD_COPY) {
+                    return Self::new("engine", "Another program is using an old copy of this torrent's files, or its drive is away. Close the program or connect the drive, then try again. You can also remove the torrent without its files.").with_detail(raw);
+                }
                 if raw.contains(crate::engine::ASTRAY) {
                     return Self::new("engine", &plain_error(Some(&raw)).unwrap_or_default()).with_detail(raw);
                 }

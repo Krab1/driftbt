@@ -41,6 +41,9 @@ pub const OWN_FOLDER: &str = "the folder is inside Drift's own session folder";
 /// Part of the `Backend` text when a file that isn't the torrent's is where one of its files would go.
 pub const TAKEN: &str = "a file of something else is there already";
 
+/// Part of the `Backend` text when a torrent can't be removed with its files because an original of a moved file can't be deleted.
+pub const OLD_COPY: &str = "an old copy of a moved file can't be deleted now";
+
 /// Error of a torrent whose saved folder its own name chose (possible before 0.1.58). It is held until its files are moved.
 pub const ASTRAY: &str = "the torrent's saved folder is outside the save folder";
 
@@ -64,6 +67,8 @@ pub trait TorrentEngine: Send + Sync {
     async fn details(&self, id: &TorrentId) -> Result<TorrentDetails>;
     async fn pause(&self, id: &TorrentId) -> Result<()>;
     async fn resume(&self, id: &TorrentId) -> Result<()>;
+    /// With `delete_files` it is a `Backend` with `OLD_COPY` in it, and nothing is removed, while an original that an earlier
+    /// move left can't be deleted. Without, that is still deleted later.
     async fn remove(&self, id: &TorrentId, delete_files: bool) -> Result<()>;
     /// Hashes the files on disk again and keeps what is correct; the torrent shows as checking meanwhile and then
     /// carries on downloading whatever is missing or damaged. Keeps the torrent paused if it was paused. The torrent is

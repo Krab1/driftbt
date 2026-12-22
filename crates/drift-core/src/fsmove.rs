@@ -214,6 +214,10 @@ fn tidy_original(src: &Path, dst: &Path, drive_there: bool, quick: bool) -> Sett
     let Ok(old) = old else {
         return if drive_there && !src.exists() { Settled::Done } else { Settled::SpareLeft };
     };
+    // The torrent can have come back to where the original was: then this is no original but its only file.
+    if std::fs::canonicalize(src).is_ok_and(|a| std::fs::canonicalize(dst).is_ok_and(|b| a == b)) {
+        return Settled::Done;
+    }
     // Renaming it to its own name changes nothing, and is refused for as long as it can't be deleted either: there is no
     // point in reading it before that.
     if quick || std::fs::rename(src, src).is_err() {
@@ -631,6 +635,8 @@ pub(crate) mod tests {
         assert!(!from.join("same").exists() && to.join("same").exists());
         assert!(["other", "longer", "alone"].iter().all(|n| from.join(n).exists()));
         assert!(!to.join("alone").exists(), "a file deleted from the torrent's folder does not come back");
+        assert_eq!(settle(&to.join("../to"), &to, &files, Side::InUse, false).unwrap(), Settled::Done);
+        assert!(to.join("same").exists(), "it is the torrent's file itself");
         std::fs::remove_dir_all(root).ok();
     }
 

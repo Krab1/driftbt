@@ -120,9 +120,13 @@ struct Move {
     absent: Vec<PathBuf>,
     /// Every file is whole in `to`, so that is where the torrent is now.
     moved: bool,
-    /// The torrent is back in the session and runs in `to`. Only an original that couldn't be deleted is left.
+    /// The torrent is back in the session and runs in `to` (or was removed since, without its files). Only an original that
+    /// couldn't be deleted is left.
     #[serde(default)]
     only_spares: bool,
+    /// Originals that earlier moves of this torrent left, and the folders they are in.
+    #[serde(default)]
+    older: Vec<(PathBuf, Vec<fsmove::Item>)>,
 }
 
 /// A move from its note: where the note is, and how far its files are.
@@ -223,6 +227,13 @@ fn saves_inside(folder: &Path, files: &[&Path], own: &Path) -> bool {
     })
 }
 
+/// `folder` in a form to compare, whatever way it is written and whether it exists or not.
+fn real(folder: &Path) -> PathBuf {
+    let p = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let p = p.ancestors().find_map(|a| Some(std::fs::canonicalize(a).ok()?.join(p.strip_prefix(a).ok()?))).unwrap_or(p);
+    if cfg!(windows) { p.to_string_lossy().to_lowercase().into() } else { p }
+}
+
 /// Tries a small file operation a few times: Windows refuses it while a virus scanner looks at the file.
 fn insist(mut f: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     for _ in 0..3 {
@@ -265,7 +276,7 @@ impl Move {
         let mut own: HashSet<PathBuf> = info.iter_file_details().map(|f| f.filename.to_pathbuf()).collect();
         #[cfg(windows)]
         own.insert(sparse_storage::skipped_store(Path::new(""), &meta.info_hash));
-        if let Some(f) = self.files.iter().map(|(f, _)| f).chain(&self.absent).find(|f| !plain_relative(f) || !own.contains(*f)) {
+        if let Some(f) = self.files.iter().chain(self.older.iter().flat_map(|(_, f)| f)).map(|(f, _)| f).chain(&self.absent).find(|f| !plain_relative(f) || !own.contains(*f)) {
             return Err(format!("{} is not a file of the torrent", f.display()));
         }
         let files: Vec<&Path> = self.files.iter().map(|(f, _)| f.as_path()).collect();
@@ -286,15 +297,35 @@ impl Move {
         }
     }
 
-    /// For a torrent that is in the session where it belongs: nothing is left but perhaps an original to delete. Says how
+    /// The folders with originals that may be left, once the torrent is back.
+    fn spares(self) -> Vec<(PathBuf, Vec<fsmove::Item>)> {
+        std::iter::once((self.torrent.output, self.files)).chain(self.older).filter(|(_, files)| !files.is_empty()).collect()
+    }
+
+    /// Deletes the originals that are left, as far as that is possible now (see `Side::InUse`).
+    fn tidy(&self, quick: bool) -> Settled {
+        let left = |from: &Path, files: &[fsmove::Item]| !matches!(fsmove::settle(from, &self.to, files, Side::InUse, quick), Ok(Settled::Done));
+        let mut any = left(&self.torrent.output, &self.files);
+        for (from, files) in &self.older {
+            any |= left(from, files);
+        }
+        if any { Settled::SpareLeft } else { Settled::Done }
+    }
+
+    /// For a torrent that is in the session where it belongs: nothing is left but perhaps originals to delete. Says how
     /// long to wait before trying that.
     fn torrent_is_back(mut self, file: &Path, settled: Settled) -> Option<Duration> {
-        if settled == Settled::Done {
+        if settled == Settled::Done && (self.only_spares || self.older.is_empty()) {
             Self::drop_file(file);
             return None;
         }
         if !self.only_spares {
-            self.only_spares = true;
+            if !self.moved {
+                // Undone: only those of earlier moves are left, and their copies are where the torrent is.
+                self.to = self.torrent.output.clone();
+                self.files.clear();
+            }
+            (self.moved, self.only_spares) = (true, true);
             if let Err(e) = self.save(file) {
                 eprintln!("couldn't write {}: {e}", file.display());
             }
@@ -324,12 +355,12 @@ impl Move {
                     eprintln!("{} is not a move of Drift's, leaving it alone: {why}", file.display());
                     return None;
                 }
-                let side = match (mv.moved, mv.only_spares) {
-                    (true, true) => Side::InUse,
-                    (true, false) => Side::New,
-                    (false, _) => Side::Old,
+                let settled = if mv.moved && mv.only_spares {
+                    Ok(mv.tidy(quick))
+                } else {
+                    let side = if mv.moved { Side::New } else { Side::Old };
+                    fsmove::settle(&mv.torrent.output, &mv.to, &mv.files, side, quick)
                 };
-                let settled = fsmove::settle(&mv.torrent.output, &mv.to, &mv.files, side, quick);
                 if let Err(e) = &settled {
                     eprintln!("a move of {} is still unfinished: {e}", mv.torrent.hash);
                 }
@@ -1719,7 +1750,57 @@ impl RqbitEngine {
     fn being_moved(&self, id: &TorrentId) -> bool {
         // A note that makes no sense stays on disk for good, so the file alone doesn't mean it.
         let busy = self.unfinished.lock().unwrap().is_some() || self.moves.try_lock().is_err();
-        busy && self.persistence_dir().is_some_and(|d| move_file(&d, &id.0).exists())
+        busy && self.persistence_dir().is_some_and(|d| move_file(&d, &id.0).exists()) && self.spares_note(id).is_none()
+    }
+
+    /// The note of a move that is over but for originals that are still to be deleted.
+    fn spares_note(&self, id: &TorrentId) -> Option<(PathBuf, Move)> {
+        let dir = self.persistence_dir()?;
+        let file = move_file(&dir, &id.0);
+        if !file.exists() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        insist(|| std::fs::read(&file).map(|b| bytes = b)).ok()?;
+        let mv: Move = serde_json::from_slice(&bytes).ok()?;
+        (mv.only_spares && mv.check(&file, &dir).is_ok()).then_some((file, mv))
+    }
+
+    /// The torrent is about to be removed with its files, and originals can only be told from other files as long as their
+    /// copies are there: they go first, or it is an error.
+    async fn delete_spares(&self, id: &TorrentId) -> Result<()> {
+        if self.spares_note(id).is_none() {
+            return Ok(());
+        }
+        let cannot = || EngineError::Backend(super::OLD_COPY.into());
+        // Another torrent's move can take hours.
+        let _alone = tokio::time::timeout(Duration::from_secs(5), self.moves.lock()).await.map_err(|_| cannot())?;
+        let Some((file, mv)) = self.spares_note(id) else { return Ok(()) };
+        match tokio::task::spawn_blocking(move || mv.tidy(false)).await.map_err(backend)? {
+            Settled::Done => Move::drop_file(&file),
+            Settled::SpareLeft => return Err(cannot()),
+        }
+        Ok(())
+    }
+
+    /// The torrent is about to be added with its files in `folder`: whatever is there under their names is no longer an
+    /// original to delete.
+    async fn keep_spares_in(&self, id: &TorrentId, folder: &Path) -> Result<()> {
+        let Some((_, mv)) = self.spares_note(id) else { return Ok(()) };
+        let own = real(folder);
+        if mv.spares().iter().all(|(f, _)| real(f) != own) {
+            return Ok(());
+        }
+        let _alone = self.moves.lock().await;
+        let Some((file, mut mv)) = self.spares_note(id) else { return Ok(()) };
+        mv.older.retain(|(f, _)| real(f) != own);
+        if real(&mv.torrent.output) == own {
+            mv.files.clear();
+        }
+        if mv.files.is_empty() && mv.older.is_empty() {
+            return insist(|| std::fs::remove_file(&file)).map_err(backend);
+        }
+        mv.save(&file).map_err(backend)
     }
 
     fn link(&self) -> Link {
@@ -1886,6 +1967,9 @@ impl TorrentEngine for RqbitEngine {
         }
         let output_folder = torrent_folder(&base, &p.name, p.files.len(), req.folder_for_single);
         self.not_our_own(&output_folder, p.files.iter().map(|f| Path::new(&f.path)))?;
+        if self.handle(&p.id).is_err() {
+            self.keep_spares_in(&p.id, &output_folder).await?;
+        }
         // Reading them can take minutes, so nothing is locked meanwhile.
         let its_own = match &source {
             AddSource::FileBytes(torrent) if self.handle(&p.id).is_err() && !self.being_moved(&p.id) => {
@@ -2008,6 +2092,9 @@ impl TorrentEngine for RqbitEngine {
     }
 
     async fn remove(&self, id: &TorrentId, delete_files: bool) -> Result<()> {
+        if delete_files && !held_on_share(&*self.handle(id)?) {
+            self.delete_spares(id).await?;
+        }
         let _same_session = self.rebuild.read().await;
         let h = self.handle(id)?;
         let (hash, folder) = (h.info_hash(), h.output_folder().to_path_buf());
@@ -2016,8 +2103,9 @@ impl TorrentEngine for RqbitEngine {
         self.session().delete(TorrentIdOrHash::Hash(hash), delete_files).await.map_err(backend)?;
         #[cfg(windows)]
         self.link.lock().unwrap().forget(&hash);
-        // A move that ended but whose note could not be deleted must not bring it back at the next start.
-        if let Some(dir) = self.persistence_dir() {
+        // A move that ended but whose note could not be deleted must not bring it back at the next start. One about originals
+        // that are still to be deleted never does.
+        if let (Some(dir), None) = (self.persistence_dir(), self.spares_note(id)) {
             Move::drop_file(&move_file(&dir, &hash.as_string()));
         }
         // The hidden file that held the bytes of the files you didn't pick goes with the rest, and so does the folder if
@@ -2094,7 +2182,8 @@ impl TorrentEngine for RqbitEngine {
         }
         let moving: HashSet<&PathBuf> = files.iter().map(|(f, _)| f).collect();
         let absent = if same { Vec::new() } else { saved.files.iter().filter(|r| !moving.contains(r)).cloned().collect() };
-        let mv = Move { torrent: saved, to, files, absent, moved: false, only_spares: false };
+        let older = self.spares_note(id).map_or_else(Vec::new, |(_, mv)| mv.spares());
+        let mv = Move { torrent: saved, to, files, absent, moved: false, only_spares: false, older };
         let file = self.persistence_dir().map(|d| move_file(&d, &mv.torrent.hash));
         if let Err(e) = mv.save_to(file.as_deref()) {
             // It can be there all the same, only not flushed. Nothing has moved, so the next look at it ends it.
@@ -2103,7 +2192,9 @@ impl TorrentEngine for RqbitEngine {
         }
         // Deleting from the session (not from disk) closes the files so they can be moved.
         if let Err(e) = session.delete(TorrentIdOrHash::Hash(hash), false).await {
-            file.as_deref().map(Move::drop_file);
+            if let Some(wait) = file.as_deref().and_then(|f| mv.torrent_is_back(f, Settled::Done)) {
+                self.finish_later(wait);
+            }
             return carry_on(backend(e)).await;
         }
         // The torrent's hidden file is about to move, so the storage must not keep the old place in mind.
@@ -3510,7 +3601,7 @@ mod tests {
         let moving = engine.moves.lock().await;
         let torrent = engine.saved(&id).unwrap();
         let bytes = base64::prelude::BASE64_STANDARD.decode(&torrent.torrent).unwrap();
-        let mv = Move { files: fsmove::present(&from, &torrent.files).unwrap(), torrent, to: to.clone(), absent: vec![], moved: false, only_spares: false };
+        let mv = Move { files: fsmove::present(&from, &torrent.files).unwrap(), torrent, to: to.clone(), absent: vec![], moved: false, only_spares: false, older: vec![] };
         engine.remove(&id, false).await.unwrap();
         mv.save(&move_file(&root.join("state"), &id.0)).unwrap();
         std::fs::create_dir_all(&to).unwrap();
@@ -3639,6 +3730,62 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Whatever happens to the torrent while an original waits to be deleted, it is deleted in the end. But not when the
+    /// torrent uses it again, and nothing is removed "with its files" as long as one of them can't be.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_original_in_use_is_not_forgotten_by_another_move_or_a_removal() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for then in ["move", "refused move", "remove", "remove and add", "delete"] {
+            let root = scratch(&format!("spare-{}", then.replace(' ', "-")));
+            let (_, engine, id) = saved_album(&root).await;
+            let (spare, note) = (root.join("dl/album/b.bin"), move_file(&root.join("state"), &id.0));
+            let torrent = base64::prelude::BASE64_STANDARD.decode(engine.saved(&id).unwrap().torrent).unwrap();
+            let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&spare).unwrap();
+            engine.relocate(&id, &root.join("done")).await.unwrap();
+            assert_eq!(state_after(&engine, &id, 30).await.0, TorrentState::Seeding, "{then}");
+            let mut now = root.join("done/album");
+            match then {
+                "move" => {
+                    engine.relocate(&id, &root.join("again")).await.unwrap();
+                    now = root.join("again/album");
+                }
+                "refused move" => {
+                    // A file with the name of the folder: found out once the move is written down.
+                    std::fs::write(root.join("file"), "x").unwrap();
+                    assert!(engine.relocate(&id, &root.join("file/x")).await.is_err());
+                }
+                "delete" => {
+                    let e = engine.remove(&id, true).await.expect_err("one of the files is in use");
+                    assert!(e.to_string().contains(crate::engine::OLD_COPY), "{e}");
+                    assert!(now.join("b.bin").exists() && engine.list().await.unwrap().len() == 1);
+                }
+                _ => engine.remove(&id, false).await.unwrap(),
+            }
+            if then == "remove and add" {
+                // Back to the old folder, where a.bin is gone: only b.bin counts here.
+                std::fs::copy(now.join("a.bin"), root.join("dl/album/a.bin")).unwrap();
+                engine.add(AddRequest { output_dir: Some(root.join("DL")), ..AddRequest::new(AddSource::FileBytes(torrent)) }).await.unwrap();
+            }
+            drop(held);
+            if then == "delete" {
+                engine.remove(&id, true).await.unwrap();
+                assert!(!now.exists());
+            }
+            try_again_now(&engine).await;
+            assert_eq!(spare.exists(), then == "remove and add", "{then}");
+            assert!(!note.exists(), "{then}");
+            if then != "delete" {
+                assert_eq!(std::fs::read(now.join("b.bin")).unwrap(), &payload()[..1_000_000], "{then}");
+            }
+            if ["move", "refused move"].contains(&then) {
+                assert_album_in(&engine, &id, &root, &now).await;
+            }
+            engine.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
     /// Telling a copy from somebody else's file means reading both. Drift doesn't wait for that when it starts.
     #[cfg(windows)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3647,7 +3794,7 @@ mod tests {
         let (cfg, engine, id) = saved_album(&root).await;
         let (from, to) = (root.join("dl/album"), root.join("done/album"));
         let torrent = engine.saved(&id).unwrap();
-        let mv = Move { files: fsmove::present(&from, &torrent.files).unwrap(), torrent, to: to.clone(), absent: vec![], moved: false, only_spares: false };
+        let mv = Move { files: fsmove::present(&from, &torrent.files).unwrap(), torrent, to: to.clone(), absent: vec![], moved: false, only_spares: false, older: vec![] };
         engine.shutdown().await;
         drop(engine);
         std::fs::create_dir_all(&to).unwrap();
@@ -3670,7 +3817,7 @@ mod tests {
             let (cfg, engine, id) = saved_album(&root).await;
             let (from, to) = (root.join("dl/album"), root.join("done/album"));
             let torrent = engine.saved(&id).unwrap();
-            let mv = Move { files: fsmove::present(&from, &torrent.files).unwrap(), torrent, to: to.clone(), absent: vec![], moved, only_spares: false };
+            let mv = Move { files: fsmove::present(&from, &torrent.files).unwrap(), torrent, to: to.clone(), absent: vec![], moved, only_spares: false, older: vec![] };
             engine.remove(&id, false).await.unwrap();
             engine.shutdown().await;
             drop(engine);
@@ -4413,7 +4560,7 @@ mod tests {
             let from = root.join("dl/album");
             let torrent = engine.saved(&id).unwrap();
             let to = if away { fsmove::tests::absent_drive().join("album") } else { root.join("done/album") };
-            let mv = Move { files: fsmove::present(&from, &torrent.files).unwrap(), torrent, to, absent: vec![], moved: false, only_spares: false };
+            let mv = Move { files: fsmove::present(&from, &torrent.files).unwrap(), torrent, to, absent: vec![], moved: false, only_spares: false, older: vec![] };
             engine.remove(&id, false).await.unwrap();
             engine.shutdown().await;
             drop(engine);
@@ -4450,6 +4597,7 @@ mod tests {
             absent: vec![],
             moved: false,
             only_spares: false,
+            older: vec![],
         };
         let (from, to) = (root.join("from/x"), root.join("to/x"));
         let name = format!("{hash}.json");
