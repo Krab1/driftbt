@@ -238,9 +238,8 @@ struct CategoryBody {
     category: Option<String>,
 }
 
-async fn set_category(State(s): State<S>, Path(id): Path<String>, Json(b): Json<CategoryBody>) -> Json<()> {
-    s.svc.manager.set_category(&TorrentId(id), b.category);
-    Json(())
+async fn set_category(State(s): State<S>, Path(id): Path<String>, Json(b): Json<CategoryBody>) -> Res<()> {
+    Ok(Json(s.svc.manager.set_category(&TorrentId(id), b.category)?))
 }
 
 #[derive(Deserialize)]
@@ -248,9 +247,8 @@ struct TagsBody {
     tags: Vec<String>,
 }
 
-async fn set_tags(State(s): State<S>, Path(id): Path<String>, Json(b): Json<TagsBody>) -> Json<()> {
-    s.svc.manager.set_tags(&TorrentId(id), b.tags);
-    Json(())
+async fn set_tags(State(s): State<S>, Path(id): Path<String>, Json(b): Json<TagsBody>) -> Res<()> {
+    Ok(Json(s.svc.manager.set_tags(&TorrentId(id), b.tags)?))
 }
 
 #[derive(Deserialize)]
@@ -258,9 +256,8 @@ struct GoalBody {
     goal: Option<Goal>,
 }
 
-async fn set_goal(State(s): State<S>, Path(id): Path<String>, Json(b): Json<GoalBody>) -> Json<()> {
-    s.svc.manager.set_goal(&TorrentId(id), b.goal);
-    Json(())
+async fn set_goal(State(s): State<S>, Path(id): Path<String>, Json(b): Json<GoalBody>) -> Res<()> {
+    Ok(Json(s.svc.manager.set_goal(&TorrentId(id), b.goal)?))
 }
 
 #[derive(Deserialize)]
@@ -279,9 +276,8 @@ struct PriorityBody {
     priority: Priority,
 }
 
-async fn set_priority(State(s): State<S>, Path(id): Path<String>, Json(b): Json<PriorityBody>) -> Json<()> {
-    s.svc.manager.set_priority(&TorrentId(id), b.priority);
-    Json(())
+async fn set_priority(State(s): State<S>, Path(id): Path<String>, Json(b): Json<PriorityBody>) -> Res<()> {
+    Ok(Json(s.svc.manager.set_priority(&TorrentId(id), b.priority)?))
 }
 
 #[derive(Deserialize)]

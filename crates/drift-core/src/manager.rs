@@ -87,6 +87,11 @@ struct State {
     shares: (HashMap<TorrentId, bandwidth::Share>, HashMap<TorrentId, bandwidth::Share>),
 }
 
+/// What a waiting address is called: its site. The rest of the address can have the key of a search source in it.
+fn address_name(u: &str) -> String {
+    reqwest::Url::parse(u).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_else(|| "?".into())
+}
+
 /// Between two tries to fetch a magnet's details.
 const LOOKUP_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 /// Each try is twice as long as the one before, up to this: one slow peer gets to finish, and trackers aren't asked
@@ -359,11 +364,12 @@ impl Manager {
     }
 
     fn save(&self, st: &mut State) {
-        // A failed save only costs bookkeeping; the torrents themselves are safe in the engine.
-        if let Err(e) = self.store.save(&st.lib) {
+        // A failed save only costs bookkeeping; the torrents themselves are safe in the engine. `tick` tries it again.
+        let saved = self.store.save(&st.lib);
+        st.dirty = saved.is_err();
+        if let Err(e) = saved {
             eprintln!("library save failed: {e}");
         }
-        st.dirty = false;
         st.last_save = Instant::now();
     }
 
@@ -391,10 +397,12 @@ impl Manager {
         self.save(&mut st);
     }
 
-    fn with_meta(&self, id: &TorrentId, f: impl FnOnce(&mut TorrentMeta)) {
+    /// Changes what is kept about a torrent that is in the list. An unknown id is refused, not given an entry of its own.
+    fn with_meta(&self, id: &TorrentId, f: impl FnOnce(&mut TorrentMeta)) -> Result<()> {
         let mut st = self.state.lock().unwrap();
-        f(meta_mut(&mut st.lib, id));
+        f(st.lib.get_mut(id).ok_or(EngineError::NotFound)?);
         self.save(&mut st);
+        Ok(())
     }
 
     /// Adds a torrent. The save folder comes from the category if it has one, else the request, else
@@ -459,12 +467,13 @@ impl Manager {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 u.hash(&mut h);
-                (TorrentId(format!("address-{:016x}", h.finish())), u.clone(), Some(u.clone()))
+                (TorrentId(format!("address-{:016x}", h.finish())), address_name(u), Some(u.clone()))
             }
             // A file is read on the spot (nothing to wait for), so a bad file is refused right away.
             AddSource::FileBytes(_) => {
                 let p = self.engine.inspect(req.source.clone()).await?;
-                (p.id, p.name, None)
+                // Nothing to fetch again, so no source: the entry only says that this add never finished.
+                (p.id, p.name, Some(String::new()))
             }
         };
         if self.state.lock().unwrap().adding.contains_key(&id) || self.engine.list().await?.iter().any(|t| t.id == id) {
@@ -558,13 +567,18 @@ impl Manager {
 
     /// Picks up adds that were still waiting for their details when the app last closed.
     pub async fn resume_pending(self: &Arc<Self>) {
-        let engine_ids: HashSet<TorrentId> = self.engine.list().await.map(|l| l.into_iter().map(|t| t.id).collect()).unwrap_or_default();
+        let listed = self.engine.list().await;
+        let sure = listed.is_ok();
+        let engine_ids: HashSet<TorrentId> = listed.unwrap_or_default().into_iter().map(|t| t.id).collect();
         let jobs: Vec<(TorrentId, PendingAdd, Option<String>, Vec<String>)> = {
             let mut st = self.state.lock().unwrap();
             let mut jobs = Vec::new();
-            let mut changed = false;
+            // A file whose add was cut off can't be read again, so what was kept about it goes.
+            let entries = st.lib.len();
+            st.lib.retain(|id, m| !sure || engine_ids.contains(id) || m.pending.as_ref().is_none_or(|p| !p.source.is_empty()));
+            let mut changed = st.lib.len() != entries;
             for (id, m) in st.lib.iter_mut() {
-                let Some(p) = m.pending.clone() else { continue };
+                let Some(p) = m.pending.clone().filter(|p| engine_ids.contains(id) || !p.source.is_empty()) else { continue };
                 if engine_ids.contains(id) {
                     m.pending = None;
                     changed = true;
@@ -584,7 +598,7 @@ impl Manager {
 
     fn restart_add(self: &Arc<Self>, id: TorrentId, p: PendingAdd, category: Option<String>, tags: Vec<String>) {
         let source = if p.source.starts_with("http://") || p.source.starts_with("https://") { AddSource::Url(p.source.clone()) } else { AddSource::Magnet(p.source.clone()) };
-        let name = magnet_name(&p.source).unwrap_or_else(|| if matches!(source, AddSource::Url(_)) { p.source.clone() } else { id.0.clone() });
+        let name = magnet_name(&p.source).unwrap_or_else(|| if matches!(source, AddSource::Url(_)) { address_name(&p.source) } else { id.0.clone() });
         let mut req = AddRequest::new(source);
         req.only_files = p.only_files;
         req.paused = p.paused;
@@ -606,6 +620,10 @@ impl Manager {
             for id in ids {
                 if let Some(m) = st.lib.get_mut(id) {
                     m.guard_paused = false;
+                    if m.files_missing {
+                        // Nor does finding its files again (see `tick`).
+                        m.progress_seen = 0;
+                    }
                 }
             }
         }
@@ -818,7 +836,7 @@ impl Manager {
         self.engine.recheck(id).await?;
         // Checking the files again is you looking at them: whatever it finds is shown as it is.
         self.forget_seen(id);
-        self.with_meta(id, |m| m.files_missing = false);
+        self.with_meta(id, |m| m.files_missing = false)?;
         // So is what a failed move left on it.
         self.state.lock().unwrap().move_notes.retain(|t, n| t != id || n.starts_with("Moving"));
         self.tick().await.map(|_| ())
@@ -872,8 +890,8 @@ impl Manager {
         Ok(())
     }
 
-    pub fn set_category(&self, id: &TorrentId, category: Option<String>) {
-        self.with_meta(id, |m| m.category = category);
+    pub fn set_category(&self, id: &TorrentId, category: Option<String>) -> Result<()> {
+        self.with_meta(id, |m| m.category = category)
     }
 
     /// Chooses which files of a torrent to download. With `delete_unchecked`, the files that are no longer wanted and
@@ -918,17 +936,17 @@ impl Manager {
     }
 
     /// Tags are trimmed, de-duplicated ignoring case, and limited in number and length.
-    pub fn set_tags(&self, id: &TorrentId, tags: Vec<String>) {
+    pub fn set_tags(&self, id: &TorrentId, tags: Vec<String>) -> Result<()> {
         let tags = clean_tags(tags);
-        self.with_meta(id, |m| m.tags = tags);
+        self.with_meta(id, |m| m.tags = tags)
     }
 
     /// Replaces this torrent's seeding goal (`None` = use the default) and re-arms it.
-    pub fn set_goal(&self, id: &TorrentId, goal: Option<Goal>) {
+    pub fn set_goal(&self, id: &TorrentId, goal: Option<Goal>) -> Result<()> {
         self.with_meta(id, |m| {
             m.goal = goal;
             m.goal_reached = false;
-        });
+        })
     }
 
     /// This torrent's own speed limits in KiB/s (0 = none), on top of the overall ones. In force at
@@ -940,10 +958,10 @@ impl Manager {
         self.with_meta(id, |m| {
             m.limit_down_kib = down;
             m.limit_up_kib = up;
-        });
+        })?;
         if let Err(e) = self.engine.set_torrent_limits(id, kib_limits(down, up)).await {
             let (d, u) = before.unwrap_or((0, 0));
-            self.with_meta(id, |m| {
+            let _ = self.with_meta(id, |m| {
                 m.limit_down_kib = d;
                 m.limit_up_kib = u;
             });
@@ -1070,8 +1088,8 @@ impl Manager {
     }
 
     /// Its share of the overall speed limit when torrents compete for it; takes effect on the next tick.
-    pub fn set_priority(&self, id: &TorrentId, priority: Priority) {
-        self.with_meta(id, |m| m.priority = priority);
+    pub fn set_priority(&self, id: &TorrentId, priority: Priority) -> Result<()> {
+        self.with_meta(id, |m| m.priority = priority)
     }
 
     /// Splits the overall limits between running torrents by priority (see `bandwidth`) and sets each running torrent's
@@ -1132,6 +1150,7 @@ impl Manager {
             let mut structural = false;
             let mut goal_stopped = HashSet::new();
             let mut lost = HashSet::new();
+            let mut found = Vec::new();
             let mut items = Vec::with_capacity(list.len());
             for t in &list {
                 if !st.lib.contains_key(&t.id) {
@@ -1168,6 +1187,18 @@ impl Manager {
                         structural = true;
                     }
                 }
+                // Held because its files couldn't be read (another program had them), and a later check found them all.
+                if !held && t.state == TorrentState::Paused {
+                    let m = st.lib.get_mut(&t.id).expect("inserted above");
+                    if m.files_missing && m.progress_seen > 0 && !data_lost(m.progress_seen, t.progress_bytes) {
+                        (m.files_missing, m.user_paused) = (false, false);
+                        structural = true;
+                        // The queue below starts the ones that still have something to download.
+                        if complete(t) {
+                            found.push(t.id.clone());
+                        }
+                    }
+                }
                 let audited = st.audited.contains(&t.id);
                 let m = st.lib.get_mut(&t.id).expect("inserted above");
                 if running && audited && !m.files_missing && m.progress_seen != t.progress_bytes {
@@ -1199,7 +1230,8 @@ impl Manager {
                     goal_stopped: false,
                 });
             }
-            let plan = queue::plan(&items, max_active);
+            let mut plan = queue::plan(&items, max_active);
+            plan.resume.append(&mut found);
             st.queued = plan.queued.clone();
             if structural || (st.dirty && st.last_save.elapsed().as_secs() >= SAVE_EVERY_SECS) {
                 self.save(&mut st);
@@ -1414,7 +1446,7 @@ mod tests {
         let (engine, m, _) = setup(0);
         let m = Arc::new(m);
         m.add(mag(3), Some("Linux".into()), vec!["iso".into()]).await.unwrap();
-        m.set_goal(&id(3), Some(Goal { ratio: Some(3.0), ..Default::default() }));
+        m.set_goal(&id(3), Some(Goal { ratio: Some(3.0), ..Default::default() })).unwrap();
         let mut again = address(3);
         again.paused = true;
         let temporary = m.add_later(again, Some("Other".into()), vec![]).await.unwrap();
@@ -1432,7 +1464,7 @@ mod tests {
         // A new torrent still takes over what was set on its temporary row.
         engine.hold_adds(true);
         let temporary = m.add_later(address(5), Some("Docs".into()), vec![]).await.unwrap();
-        m.set_tags(&temporary, vec!["late".into()]);
+        m.set_tags(&temporary, vec!["late".into()]).unwrap();
         engine.hold_adds(false);
         let mm = m.clone();
         until("the second address", move || mm.state.lock().unwrap().adding.is_empty()).await;
@@ -1581,7 +1613,7 @@ mod tests {
     async fn recheck_goes_to_the_engine_and_keeps_the_torrent_in_the_library() {
         let (engine, m, _) = setup(0);
         m.add(mag(1), None, vec![]).await.unwrap();
-        m.set_category(&id(1), Some("Linux".into()));
+        m.set_category(&id(1), Some("Linux".into())).unwrap();
         m.recheck(&id(1)).await.unwrap();
         assert_eq!(engine.rechecked(), [id(1)]);
         assert_eq!(m.snapshot().await.unwrap()[0].category.as_deref(), Some("Linux"));
@@ -1605,8 +1637,8 @@ mod tests {
         assert_eq!(engine.live_limits(&id(1)), Limits::default());
         assert_eq!(engine.live_limits(&id(2)), Limits { down_bps: None, up_bps: Some(50 * 1024) });
 
-        m.set_priority(&id(1), Priority::High);
-        m.set_priority(&id(2), Priority::Low);
+        m.set_priority(&id(1), Priority::High).unwrap();
+        m.set_priority(&id(2), Priority::Low).unwrap();
         let v = m.tick().await.unwrap();
         assert_eq!((v[0].priority, v[1].priority), (Priority::High, Priority::Low));
         assert_eq!(engine.live_limits(&id(1)).down_bps, Some(800 * 1024));
@@ -1829,7 +1861,7 @@ mod tests {
 
                 assert_eq!(v[0].goal, None, "the default goal is not the torrent's own");
 
-        m.set_goal(&id(1), Some(Goal { ratio: Some(1.0), minutes: None }));
+        m.set_goal(&id(1), Some(Goal { ratio: Some(1.0), minutes: None })).unwrap();
         let v = m.tick().await.unwrap();
         assert_eq!(v[0].stats.state, Paused, "a new goal re-arms it");
         assert_eq!(v[0].goal, Some(Goal { ratio: Some(1.0), minutes: None }), "and the goal dialog can show it");
@@ -1862,8 +1894,8 @@ mod tests {
         assert_eq!(engine.output_dir(&a), Some("E:/linux".into()), "the category folder reaches the engine");
         assert_eq!(engine.output_dir(&id(2)), Some("D:/dl".into()), "no category: the default download folder");
 
-        m.set_category(&a, None);
-        m.set_tags(&a, vec!["a".into(), "b".into()]);
+        m.set_category(&a, None).unwrap();
+        m.set_tags(&a, vec!["a".into(), "b".into()]).unwrap();
         let v = m.snapshot().await.unwrap();
         let one = v.iter().find(|t| t.stats.id == a).unwrap();
         assert_eq!((one.category.clone(), one.tags.len()), (None, 2));
@@ -2038,7 +2070,7 @@ mod tests {
             engine.advance(&id(3), 1 << 30);
             m.tick().await.unwrap();
             // Resumed by the user after its goal was reached.
-            m.with_meta(&id(1), |m| m.goal_reached = true);
+            m.with_meta(&id(1), |m| m.goal_reached = true).unwrap();
             m.pause(&id(3)).await.unwrap();
             engine.start_held(&[id(1), id(2)]);
             let m = restarted(&engine, &store);
@@ -2213,6 +2245,117 @@ mod tests {
         let b = second.add(mag(2), None, vec![]).await.unwrap();
         let v = second.tick().await.unwrap();
         assert!(v.iter().find(|t| t.stats.id == b).unwrap().note.is_none());
+    }
+
+    /// A torrent whose files another program had open at the start: held as missing, then a later check finds them.
+    #[tokio::test]
+    async fn files_found_again_end_the_hold_unless_the_user_paused_it() {
+        use TorrentState::*;
+        let engine = Arc::new(FakeEngine::new());
+        let store: Arc<dyn MetaStore> = Arc::new(MemoryMetaStore::default());
+        let first = restarted(&engine, &store);
+        let (a, b, c) = (first.add(mag(1), None, vec![]).await.unwrap(), first.add(mag(2), None, vec![]).await.unwrap(), first.add(mag(3), None, vec![]).await.unwrap());
+        first.tick().await.unwrap();
+        let total = engine.list().await.unwrap()[0].total_bytes;
+        for (t, bytes) in [(&a, total / 2), (&b, total / 2), (&c, total)] {
+            engine.advance(t, bytes);
+        }
+        first.tick().await.unwrap();
+        drop(first);
+
+        for t in [&a, &b, &c] {
+            engine.set_progress(t, 0);
+            engine.force_state(t, Downloading);
+        }
+        let second = restarted(&engine, &store);
+        assert!(second.tick().await.unwrap().iter().all(|t| t.stats.state == Paused && t.note.is_some()));
+        assert!(second.tick().await.unwrap().iter().all(|t| t.note.is_some()), "still gone, still held");
+        second.pause(&b).await.unwrap();
+        for (t, bytes) in [(&a, total / 2), (&b, total / 2), (&c, total)] {
+            engine.set_progress(t, bytes);
+        }
+        second.tick().await.unwrap();
+        let v = second.tick().await.unwrap();
+        let of = |id: &TorrentId| v.iter().find(|t| &t.stats.id == id).unwrap();
+        assert_eq!((of(&a).stats.state, of(&a).note.clone()), (Downloading, None));
+        assert_eq!(of(&b).stats.state, Paused, "the user's pause stays");
+        assert_ne!(of(&c).stats.state, Paused, "a finished one seeds again");
+    }
+
+    /// A store on a disk that is full for a while.
+    #[derive(Default)]
+    struct FullDisk(MemoryMetaStore, std::sync::atomic::AtomicBool);
+
+    impl MetaStore for FullDisk {
+        fn load(&self) -> Library {
+            self.0.load()
+        }
+        fn save(&self, library: &Library) -> std::io::Result<()> {
+            if self.1.load(std::sync::atomic::Ordering::SeqCst) { Err(std::io::ErrorKind::StorageFull.into()) } else { self.0.save(library) }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_save_that_failed_is_tried_again() {
+        let store = Arc::new(FullDisk::default());
+        let m = Manager::new(Arc::new(FakeEngine::new()), store.clone(), Arc::new(Mutex::new(Settings::default())));
+        let a = m.add(mag(1), None, vec![]).await.unwrap();
+        m.tick().await.unwrap();
+        store.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        m.set_category(&a, Some("Docs".into())).unwrap();
+        store.1.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(store.load()[&a].category, None);
+        m.state.lock().unwrap().last_save = Instant::now().checked_sub(std::time::Duration::from_secs(SAVE_EVERY_SECS)).expect("the PC has been on that long");
+        m.tick().await.unwrap();
+        assert_eq!(store.load()[&a].category.as_deref(), Some("Docs"));
+    }
+
+    #[tokio::test]
+    async fn an_unknown_torrent_gets_no_entry() {
+        let (_, m, _) = setup(0);
+        let gone = |r: Result<()>| assert!(matches!(r, Err(EngineError::NotFound)));
+        gone(m.set_category(&id(9), Some("x".into())));
+        gone(m.set_tags(&id(9), vec!["x".into()]));
+        gone(m.set_goal(&id(9), None));
+        gone(m.set_priority(&id(9), Priority::High));
+        gone(m.set_torrent_limits(&id(9), 1, 1).await);
+        assert!(m.state.lock().unwrap().lib.is_empty());
+    }
+
+    /// The bytes of a file are not kept, so an add that was cut off leaves nothing behind.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_file_whose_add_was_cut_off_leaves_no_entry() {
+        let engine = Arc::new(FakeEngine::new());
+        let store: Arc<dyn MetaStore> = Arc::new(MemoryMetaStore::default());
+        let first = Arc::new(restarted(&engine, &store));
+        engine.hold_adds(true);
+        let a = first.add_later(AddRequest::new(AddSource::FileBytes(format!("btih:{:040x}", 4).into_bytes())), Some("Docs".into()), vec![]).await.unwrap();
+        assert!(store.load().contains_key(&a));
+        let second = Arc::new(restarted(&engine, &store));
+        second.resume_pending().await;
+        assert!(store.load().is_empty() && second.snapshot().await.unwrap().is_empty());
+
+        engine.hold_adds(false);
+        let mm = first.clone();
+        until("the add to finish", move || mm.state.lock().unwrap().adding.is_empty()).await;
+        assert!(store.load().get(&a).is_some_and(|m| m.pending.is_none()), "one that did finish is kept");
+        let third = Arc::new(restarted(&engine, &store));
+        third.resume_pending().await;
+        assert!(store.load().contains_key(&a));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_waiting_address_is_shown_by_its_site_not_with_the_key_in_it() {
+        let engine = Arc::new(FakeEngine::new());
+        engine.hold_adds(true);
+        let store: Arc<dyn MetaStore> = Arc::new(MemoryMetaStore::default());
+        let first = Arc::new(restarted(&engine, &store));
+        first.add_later(AddRequest::new(AddSource::Url("https://user:pw@indexer.example/dl/1.torrent?apikey=SECRET".into())), None, vec![]).await.unwrap();
+        let second = Arc::new(restarted(&engine, &store));
+        second.resume_pending().await;
+        for m in [first, second] {
+            assert_eq!(m.snapshot().await.unwrap()[0].stats.name, "indexer.example");
+        }
     }
 
     #[test]

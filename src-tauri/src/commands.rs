@@ -73,19 +73,19 @@ pub async fn remove_torrent(state: State<'_, AppState>, id: TorrentId, delete_fi
 }
 
 #[tauri::command]
-pub fn set_torrent_category(state: State<'_, AppState>, id: TorrentId, category: Option<String>) {
-    state.manager.set_category(&id, category);
+pub fn set_torrent_category(state: State<'_, AppState>, id: TorrentId, category: Option<String>) -> ApiResult<()> {
+    Ok(state.manager.set_category(&id, category)?)
 }
 
 #[tauri::command]
-pub fn set_torrent_tags(state: State<'_, AppState>, id: TorrentId, tags: Vec<String>) {
-    state.manager.set_tags(&id, tags);
+pub fn set_torrent_tags(state: State<'_, AppState>, id: TorrentId, tags: Vec<String>) -> ApiResult<()> {
+    Ok(state.manager.set_tags(&id, tags)?)
 }
 
 /// `None` goes back to the default seeding goal.
 #[tauri::command]
-pub fn set_torrent_goal(state: State<'_, AppState>, id: TorrentId, goal: Option<Goal>) {
-    state.manager.set_goal(&id, goal);
+pub fn set_torrent_goal(state: State<'_, AppState>, id: TorrentId, goal: Option<Goal>) -> ApiResult<()> {
+    Ok(state.manager.set_goal(&id, goal)?)
 }
 
 /// This torrent's own speed limits in KiB/s; 0 = none. The overall limit still applies on top.
@@ -96,8 +96,8 @@ pub async fn set_torrent_limits(state: State<'_, AppState>, id: TorrentId, down_
 
 /// Its share of the overall speed limit when torrents compete for it.
 #[tauri::command]
-pub fn set_torrent_priority(state: State<'_, AppState>, id: TorrentId, priority: Priority) {
-    state.manager.set_priority(&id, priority);
+pub fn set_torrent_priority(state: State<'_, AppState>, id: TorrentId, priority: Priority) -> ApiResult<()> {
+    Ok(state.manager.set_priority(&id, priority)?)
 }
 
 #[tauri::command]
