@@ -124,7 +124,7 @@
     </div>
     <label class="check"><input type="checkbox" checked={s.vpn_guard.auto_resume} onchange={(e) => { const v = e.currentTarget.checked; ui.saveSettings((c) => ({ vpn_guard: { ...c.vpn_guard, auto_resume: v } })); }} /> {t("Resume what it paused when the VPN comes back")}</label>
     <small>
-      {t("Drift can't bind to an adapter on Windows, so this is a watchdog: within a few seconds of your VPN dropping it pauses everything and holds the queue. A little traffic could leave in that gap. For a hard guarantee, use your VPN's own kill switch as well.")}
+      {t("Drift can't bind to an adapter on Windows, so this is a watchdog: within a few seconds of your VPN dropping it pauses everything and holds the queue. A little traffic could leave in that gap. DHT, local discovery and the listening port are not paused: until the VPN is back they use your real address. For a hard guarantee, use your VPN's own kill switch as well.")}
     </small>
   </div>
 
