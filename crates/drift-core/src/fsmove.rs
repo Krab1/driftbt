@@ -70,7 +70,7 @@ pub fn move_files(from: &Path, to: &Path, files: &[Item], commit: impl FnOnce() 
 
 /// Ends a move that stopped part way, on the side that counts: `to` if it was committed (`moved`), `from` if not. Doing it
 /// again does no harm. It renames and deletes; only a file that is whole on both sides of a move being undone is read, to
-/// tell a copy from somebody else's file. An error means a file is still on the wrong side, or on neither while the
+/// tell a copy from somebody else's file (if it can't be read, both stay). An error means a file is still on the wrong side, or on neither while the
 /// drive of one is away; the others are done. A file that is on neither although both drives are there is gone for good, and
 /// not an error. A spare copy that can't be deleted is only logged.
 pub fn settle(from: &Path, to: &Path, files: &[Item], moved: bool) -> io::Result<()> {
@@ -78,6 +78,17 @@ pub fn settle(from: &Path, to: &Path, files: &[Item], moved: bool) -> io::Result
     let one = |(r, original): &Item| -> io::Result<()> {
         let (src, dst) = (from.join(r), to.join(r));
         if moved {
+            if !dst.try_exists()? {
+                // It was there when the move was noted as done: a power cut has taken the rename back.
+                if len(&part(&dst)) == Some(*original) {
+                    std::fs::rename(part(&dst), &dst)?;
+                    flush_name(&dst)?;
+                } else if len(&src) == Some(*original) {
+                    bring(&src, &dst)?;
+                } else if !reachable(to) {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, format!("the drive of {} is away", dst.display())));
+                }
+            }
             if len(&src).is_some() && len(&src) == len(&dst) {
                 delete_spare(&src);
             }
@@ -94,8 +105,12 @@ pub fn settle(from: &Path, to: &Path, files: &[Item], moved: bool) -> io::Result
             if len(&src) == len(&dst) {
                 // The same length is no proof: the move may not have got to this file, and this one was always here.
                 // ponytail: read again on every retry while another file of the move is stuck; remember it if that is ever slow.
-                if same_bytes(&src, &dst)? {
-                    delete_spare(&dst);
+                match same_bytes(&src, &dst) {
+                    Ok(true) => delete_spare(&dst),
+                    Ok(false) => {}
+                    // The old folder has its file, which is all the torrent needs: not worth keeping it away for.
+                    Err(e) if src.try_exists()? => eprintln!("couldn't compare {} with {}, keeping both: {e}", src.display(), dst.display()),
+                    Err(e) => return Err(e),
                 }
                 return Ok(());
             }
@@ -150,7 +165,17 @@ fn reachable(folder: &Path) -> bool {
 }
 
 fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
-    let (mut a, mut b) = (File::open(a)?, File::open(b)?);
+    // A virus scanner can have one of them for a moment.
+    let open = |p: &Path| {
+        for wait in [100, 300] {
+            if let Ok(f) = File::open(p) {
+                return Ok(f);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+        }
+        File::open(p)
+    };
+    let (mut a, mut b) = (open(a)?, open(b)?);
     let (mut x, mut y) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
     loop {
         let n = a.read(&mut x)?;
@@ -210,7 +235,13 @@ fn bring(src: &Path, dst: &Path) -> io::Result<()> {
             },
         }
     }
-    Ok(())
+    flush_name(dst)
+}
+
+/// Gets the rename that made `p` onto the disk: the original may be deleted right after.
+fn flush_name(p: &Path) -> io::Result<()> {
+    // Windows writes the name down with the file, elsewhere it belongs to the folder.
+    flush(if cfg!(windows) { p } else { p.parent().unwrap_or(p) })
 }
 
 /// Gets a finished copy onto the disk itself. Windows only does that for a file opened for writing, which a read-only one
@@ -446,6 +477,44 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
+    /// A power cut can take back a rename the move had already counted on. The bytes are there, under the old name.
+    #[test]
+    fn a_finished_move_whose_last_renames_were_lost_is_completed() {
+        let root = scratch("lost-rename");
+        let (from, to) = (root.join("from"), root.join("to"));
+        let files: Vec<Item> = ["copied", "tidied", "renamed", "half", "gone"].iter().map(|n| (Path::new("sub").join(n), 5)).collect();
+        let (old, new) = (from.join("sub"), to.join("sub"));
+        put(&old.join("copied"), "whole");
+        put(&part(&new.join("copied")), "whole");
+        put(&part(&new.join("tidied")), "whole");
+        put(&old.join("renamed"), "whole");
+        put(&part(&new.join("half")), "ha");
+        settle(&from, &to, &files, true).unwrap();
+        for name in ["copied", "tidied", "renamed"] {
+            assert_eq!(std::fs::read_to_string(new.join(name)).ok().as_deref(), Some("whole"), "{name}");
+            assert!(!part(&new.join(name)).exists(), "{name}");
+        }
+        assert!(!new.join("half").exists(), "half a copy never gets the name");
+        assert!(!old.exists(), "one copy only");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// Which of the two is ours can't be told when one can't be read. Both stay, and the torrent is not kept waiting for it.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_cannot_be_read_does_not_hold_up_undoing_a_move() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = scratch("unreadable");
+        let (from, to) = (root.join("from"), root.join("to"));
+        put(&from.join("a.bin"), "a");
+        put(&to.join("a.bin"), "a");
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(to.join("a.bin")).unwrap();
+        settle(&from, &to, &[("a.bin".into(), 1)], false).unwrap();
+        drop(held);
+        assert!(from.join("a.bin").exists() && to.join("a.bin").exists());
+        std::fs::remove_dir_all(root).ok();
+    }
+
     /// Both folders can be looked at (or could be made) and the file is in neither: it is gone, and waiting won't help.
     #[test]
     fn a_file_that_is_really_gone_does_not_hold_up_undoing_a_move() {
@@ -504,6 +573,23 @@ pub(crate) mod tests {
         assert_eq!(bring(&src, &dst).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(crate::jsonfile::SYNCS.get(), before + 1);
         assert!(std::fs::metadata(part(&dst)).unwrap().permissions().readonly(), "the copy is read-only like the original");
+    }
+
+    /// The name is on the disk too before the original may go, not only the bytes.
+    #[cfg(windows)]
+    #[test]
+    fn the_name_of_a_copy_is_flushed_as_well() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = scratch("flush-name");
+        let (src, dst) = (root.join("a.bin"), root.join("to/a.bin"));
+        put(&src, "a");
+        let _held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&src).unwrap();
+        let before = crate::jsonfile::SYNCS.get();
+        bring(&src, &dst).unwrap();
+        assert!(src.exists() && dst.exists(), "copied, not renamed");
+        assert_eq!(crate::jsonfile::SYNCS.get(), before + 2);
+        drop(_held);
+        std::fs::remove_dir_all(root).ok();
     }
 
     /// `b.bin` can't be renamed (as when moving to another drive), so it is copied: the original stays until the commit, and
