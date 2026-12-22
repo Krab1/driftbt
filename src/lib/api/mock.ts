@@ -178,7 +178,7 @@ export function createMockApi(count = 40): Api {
     });
   };
   applyQueue();
-  const snapshot = () => torrents.map((t) => ({ ...t }));
+  const snapshot = () => torrents.map((t) => ({ ...t, goal: goals.get(t.id) ?? null }));
   const find = (id: string) => torrents.find((t) => t.id === id) ?? fail("not_found", "That torrent no longer exists.");
 
   const details = (id: string): TorrentDetails => {

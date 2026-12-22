@@ -36,6 +36,8 @@ export interface Torrent extends TorrentStats {
   limit_up_kib: number;
   /** Its share of the overall speed limit when torrents compete for it. */
   priority: Priority;
+  /** This torrent's own seeding goal; null = the default. Left out by a backend that doesn't report it. */
+  goal?: Goal | null;
 }
 
 export type Priority = "low" | "normal" | "high";
