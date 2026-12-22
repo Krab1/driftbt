@@ -193,7 +193,7 @@ pub async fn reveal_torrent(state: State<'_, AppState>, id: TorrentId) -> ApiRes
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_adapters() -> Vec<Adapter> {
     drift_core::guard::adapters()
 }
@@ -213,7 +213,7 @@ pub fn guard_status(state: State<'_, AppState>) -> GuardStatus {
     state.guard_status.lock().unwrap().clone()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn filter_status(state: State<'_, AppState>) -> FilterStatus {
     let s = state.settings.lock().unwrap().clone();
     state.net.filter_status(&s)
@@ -245,7 +245,7 @@ pub async fn install_plugin(state: State<'_, AppState>, id: String, version: Str
     state.svc.install_plugin(&id, &version).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn rollback_plugin(state: State<'_, AppState>, id: String) -> ApiResult<()> {
     state.svc.rollback_plugin(&id)
 }
@@ -260,7 +260,7 @@ pub async fn set_plugin_secret(state: State<'_, AppState>, id: String, key: Stri
     state.svc.set_plugin_secret(&id, &key, &value).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn plugin_log(state: State<'_, AppState>, id: String) -> ApiResult<String> {
     state.svc.plugin_log(&id)
 }
@@ -285,7 +285,7 @@ pub async fn simulator_status(state: State<'_, AppState>, plugin: String, info_h
     state.svc.simulator_status(&plugin, &info_hash).await
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_plugins(state: State<'_, AppState>) -> Vec<drift_core::plugins::PluginInfo> {
     state.svc.list_plugins()
 }

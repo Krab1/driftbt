@@ -141,10 +141,10 @@ fn windows_adapters() -> Vec<Adapter> {
 
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
     let mut size: u32 = 16 * 1024;
-    let mut buf: Vec<u8> = Vec::new();
+    let mut buf: Vec<u64> = Vec::new();
     for _ in 0..4 {
         // u64 elements keep the buffer 8-byte aligned, as the structures require.
-        buf = vec![0u8; size as usize];
+        buf = vec![0u64; (size as usize).div_ceil(8)];
         // SAFETY: `buf` is at least `size` bytes and outlives the call; Windows writes a linked list into it.
         let rc = unsafe { GetAdaptersAddresses(u32::from(AF_UNSPEC), flags, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut size) };
         if rc == 0 {

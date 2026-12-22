@@ -37,6 +37,8 @@ pub struct ListState {
 struct StateFile {
     lists: BTreeMap<String, ListState>,
     active_hash: Option<u64>,
+    /// Ranges in the merged list, so showing the number doesn't take reading the whole list. Missing in an older file.
+    active_ranges: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -96,7 +98,8 @@ impl IpFilterService {
 
     pub fn status(&self, cfg: &IpFilterSettings) -> FilterStatus {
         let st = self.state.lock().unwrap();
-        let active_ranges = if cfg.enabled { std::fs::read_to_string(self.active_path()).map(|t| ipfilter::parse(&t).ranges.len()).unwrap_or(0) } else { 0 };
+        let count = || std::fs::read_to_string(self.active_path()).map(|t| ipfilter::parse(&t).ranges.len()).unwrap_or(0);
+        let active_ranges = if self.active_file(cfg).is_none() { 0 } else { st.active_ranges.unwrap_or_else(count) };
         FilterStatus { enabled: cfg.enabled, active_ranges, lists: st.lists.clone() }
     }
 
@@ -166,6 +169,7 @@ impl IpFilterService {
         };
         let changed = st.active_hash != hash;
         st.active_hash = hash;
+        st.active_ranges = hash.map(|_| all.len());
         self.save(&st);
         Refreshed { active_file, changed }
     }
@@ -256,6 +260,9 @@ mod tests {
         let merged = ipfilter::parse(&std::fs::read_to_string(&file).unwrap()).ranges;
         assert!(merged.contains("1.2.3.9".parse().unwrap()) && merged.contains("5.5.5.5".parse().unwrap()));
         assert_eq!(svc.status(&c).active_ranges, 2);
+        // The state file of an older Drift has no count.
+        std::fs::remove_file(d.join("f/state.json")).unwrap();
+        assert_eq!(IpFilterService::new(d.join("f")).status(&c).active_ranges, 2);
 
         // unchanged lists: same file, nothing for the engine to reload
         assert!(!svc.refresh(&c, false, 2000).await.changed);

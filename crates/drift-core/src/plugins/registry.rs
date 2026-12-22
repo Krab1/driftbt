@@ -15,7 +15,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{check, safe_id, Manifest, Permissions, API};
+use super::{check, safe_id, Manifest, API};
 
 pub const INDEX_URL: &str = "https://raw.githubusercontent.com/Krab1/driftbt/main/registry/index.json";
 /// The same minisign key that signs Drift's own updates (base64 of the .pub file, as in tauri.conf.json).
@@ -307,8 +307,13 @@ fn read_manifest(dir: &Path) -> Option<Manifest> {
     serde_json::from_slice(crate::jsonfile::strip_bom(&std::fs::read(dir.join("plugin.json")).ok()?)).ok()
 }
 
-/// Whether `new` may reach something `old` couldn't.
-fn wider(old: &Permissions, new: &Permissions) -> bool {
+/// Whether `new` may reach something `old` couldn't, or do another job (a search source that now also gets every finished
+/// download).
+fn wider(old: &Manifest, new: &Manifest) -> bool {
+    if new.kinds.iter().any(|k| !old.kinds.contains(k)) {
+        return true;
+    }
+    let (old, new) = (&old.permissions, &new.permissions);
     (!old.net.iter().any(|h| h == "*") && new.net.iter().any(|h| !old.net.contains(h))) || new.fs.iter().any(|p| !old.fs.contains(p))
 }
 
@@ -330,7 +335,7 @@ pub fn apply_pending(plugins: &Path) -> Vec<String> {
         match read_manifest(&e.path()) {
             Some(m) if m.id == id && check(&m, &e.path()).is_ok() => {
                 let old = read_manifest(&live);
-                if old.is_none_or(|o| wider(&o.permissions, &m.permissions)) {
+                if old.is_none_or(|o| wider(&o, &m)) {
                     needs_approval.push(id.clone());
                 }
             }
@@ -565,6 +570,12 @@ mod tests {
         put(&root.join(".staging").join("fresh"), "1.0.0", "");
         std::fs::write(root.join(".staging").join("fresh").join("plugin.json"), manifest("fresh", "1.0.0")).unwrap();
         assert_eq!(apply_pending(&root), ["fresh"]);
+        // The same access, but another job: approved again.
+        let staged = root.join(".staging/ex");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("p.exe"), b"MZ").unwrap();
+        std::fs::write(staged.join("plugin.json"), manifest("ex", "9.0.0").replace(r#"["search"]"#, r#"["search","postprocess"]"#)).unwrap();
+        assert_eq!(apply_pending(&root), ["ex"]);
         std::fs::remove_dir_all(root).ok();
     }
 

@@ -51,13 +51,18 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
 /// Playlist text for the media files among `files` (paths relative to the playlist's folder), or
 /// `None` when there is nothing to play or only one file (a playlist of one is noise).
 pub fn m3u8(files: &[String]) -> Option<String> {
-    let mut media: Vec<String> = files.iter().filter(|f| is_media(f)).map(|f| f.replace('\\', "/")).collect();
+    // One file per line: a name with a line break in it would add entries of its own.
+    let mut media: Vec<String> = files.iter().filter(|f| is_media(f) && !f.contains(char::is_control)).map(|f| f.replace('\\', "/")).collect();
     if media.len() < 2 {
         return None;
     }
     media.sort_by(|a, b| natural_cmp(a, b));
     let mut out = String::from("#EXTM3U\n");
     for f in media {
+        // Otherwise a player takes it for a comment, or for an address.
+        if f.starts_with('#') || f.split('/').next().is_some_and(|first| first.contains(':')) {
+            out.push_str("./");
+        }
         out.push_str(&f);
         out.push('\n');
     }
@@ -83,6 +88,12 @@ mod tests {
     fn keeps_media_only_case_insensitive_and_normalises_slashes() {
         let list = m3u8(&s(&["Album\\02 B.FLAC", "Album/cover.jpg", "Album/01 A.mp3", "readme.txt"])).unwrap();
         assert_eq!(list, "#EXTM3U\nAlbum/01 A.mp3\nAlbum/02 B.FLAC\n");
+    }
+
+    #[test]
+    fn a_file_name_cant_add_an_entry_a_comment_or_an_address() {
+        let list = m3u8(&s(&["a.mp3", "b\nhttp://evil.example/x.mp3", "c\r.mp3", "#1.mp3", "http://x/y.mp3", "d/e:f.mp3"])).unwrap();
+        assert_eq!(list, "#EXTM3U\n./#1.mp3\na.mp3\nd/e:f.mp3\n./http://x/y.mp3\n");
     }
 
     #[test]

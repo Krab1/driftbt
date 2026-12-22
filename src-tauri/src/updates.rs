@@ -46,7 +46,18 @@ pub async fn check(app: &AppHandle) -> Result<Option<UpdateInfo>, String> {
 /// running and stops with "Failed to kill Drift". Here a detached helper waits, ends this process if it is still
 /// there, and only then starts the installer, which restarts Drift when it finishes.
 pub async fn install(app: &AppHandle) -> Result<(), String> {
+    // Taken, so a second click can't install it twice; put back if it fails, so the next click can try again.
     let update = app.state::<Pending>().0.lock().unwrap().take().ok_or("There's no update waiting. Check for updates first.")?;
+    let done = download_and_start(app, &update).await;
+    if done.is_err() {
+        app.state::<Pending>().0.lock().unwrap().get_or_insert(update);
+    }
+    done
+}
+
+async fn download_and_start(app: &AppHandle, update: &Update) -> Result<(), String> {
+    #[cfg(not(windows))]
+    let _ = app;
     let bytes = update.download(|_, _| {}, || {}).await.map_err(|e| {
         eprintln!("update download failed: {e}");
         "The update couldn't be downloaded. Try again later.".to_string()
