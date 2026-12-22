@@ -1535,9 +1535,10 @@ impl RqbitEngine {
         let done = task.await;
         *settling = None;
         let Ok((_no_other, found, took)) = done else { return };
+        // Files that aren't done yet can mean reading the same big ones again: not all the time.
+        let pause = if found.0.iter().all(|(_, _, s)| matches!(s, Ok(Settled::Done))) { Duration::ZERO } else { took * 10 };
         let left = finish_moves(&self.session(), &self.link(), found, 1).await;
-        // Trying again can mean reading the same big files again: not all the time.
-        *self.unfinished.lock().unwrap() = left.map(|wait| Instant::now() + wait.max(took * 10));
+        *self.unfinished.lock().unwrap() = left.map(|wait| Instant::now() + wait.max(pause));
     }
 
     fn being_moved(&self, id: &TorrentId) -> bool {

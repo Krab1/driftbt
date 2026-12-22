@@ -102,14 +102,22 @@ pub fn settle(from: &Path, to: &Path, files: &[Item], side: Side, quick: bool) -
         if side == Side::New {
             if !dst.try_exists()? {
                 // It was there when the move was noted as done: a power cut has taken the rename back.
-                if len(&part(&dst)) == Some(*original) {
-                    std::fs::rename(part(&dst), &dst)?;
-                    flush_name(&dst)?;
-                } else if len(&src) == Some(*original) {
+                // The original first: a copy of it that was cut short can have the full length already.
+                if len(&src) == Some(*original) {
                     if quick {
                         return later(&src);
                     }
                     bring(&src, &dst)?;
+                    if part(&dst).exists() {
+                        delete_spare(&part(&dst));
+                    }
+                } else if len(&part(&dst)) == Some(*original) {
+                    if !reachable(from) {
+                        return Err(io::Error::new(io::ErrorKind::NotFound, format!("the drive of {} is away", src.display())));
+                    }
+                    // Originals only go once their copies are whole.
+                    std::fs::rename(part(&dst), &dst)?;
+                    flush_name(&dst)?;
                 } else if !reachable(to) {
                     return Err(io::Error::new(io::ErrorKind::NotFound, format!("the drive of {} is away", dst.display())));
                 }
@@ -200,7 +208,9 @@ fn tidy_original(src: &Path, dst: &Path, drive_there: bool, quick: bool) -> Sett
         return Settled::SpareLeft;
     }
     match new.and_then(|new| Ok(old == new && same_bytes(src, dst)?)) {
-        Ok(true) => drop(delete_spare(src)),
+        // A program that is running gets this far.
+        Ok(true) if !delete_spare(src) => return Settled::SpareLeft,
+        Ok(true) => {}
         Ok(false) => eprintln!("{} is not the same as {} any more, leaving it", src.display(), dst.display()),
         Err(e) => eprintln!("couldn't compare {} with {}, leaving it: {e}", src.display(), dst.display()),
     }
@@ -536,7 +546,8 @@ pub(crate) mod tests {
         let files: Vec<Item> = ["copied", "tidied", "renamed", "half", "gone"].iter().map(|n| (Path::new("sub").join(n), 5)).collect();
         let (old, new) = (from.join("sub"), to.join("sub"));
         put(&old.join("copied"), "whole");
-        put(&part(&new.join("copied")), "whole");
+        // A second copy that was cut short: it has the full length from the start when the file is sparse.
+        put(&part(&new.join("copied")), "who\0\0");
         put(&part(&new.join("tidied")), "whole");
         put(&old.join("renamed"), "whole");
         put(&part(&new.join("half")), "ha");
@@ -583,6 +594,27 @@ pub(crate) mod tests {
         assert!(!from.join("same").exists() && to.join("same").exists());
         assert!(["other", "longer", "alone"].iter().all(|n| from.join(n).exists()));
         assert!(!to.join("alone").exists(), "a file deleted from the torrent's folder does not come back");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// A program that runs can be renamed and read, but not deleted.
+    #[cfg(windows)]
+    #[test]
+    fn an_original_that_is_running_is_deleted_when_it_has_ended() {
+        let root = scratch("running");
+        let (from, to) = (root.join("from"), root.join("to"));
+        for d in [&from, &to] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::copy(r"C:\Windows\System32\PING.EXE", d.join("game.exe")).unwrap();
+        }
+        let files: [Item; 1] = [("game.exe".into(), std::fs::metadata(to.join("game.exe")).unwrap().len())];
+        let mut game = std::process::Command::new(from.join("game.exe")).args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let running = settle(&from, &to, &files, Side::InUse, false);
+        game.kill().unwrap();
+        game.wait().unwrap();
+        assert_eq!(running.unwrap(), Settled::SpareLeft);
+        assert_eq!(settle(&from, &to, &files, Side::InUse, false).unwrap(), Settled::Done);
+        assert!(!from.join("game.exe").exists() && to.join("game.exe").exists());
         std::fs::remove_dir_all(root).ok();
     }
 
