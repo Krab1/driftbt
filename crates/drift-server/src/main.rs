@@ -12,6 +12,7 @@ use drift_core::events::completions;
 use drift_core::library::JsonMetaStore;
 use drift_core::manager::{GuardStatus, Manager, SharedSettings};
 use drift_core::netctl::{self, IpFilterService, NetControl};
+use drift_core::off_limits::OffLimits;
 use drift_core::search::config::Secrets;
 use drift_core::service::{playlist_on_complete, Service};
 use drift_core::settings::{JsonFileStore, SettingsStore};
@@ -112,6 +113,9 @@ async fn run() -> Result<(), String> {
         }
     }
     let download_dir = settings.download_dir.clone().unwrap_or_else(|| data_dir.join("downloads"));
+    // Next to the program: the first-party search sources, installed into the data folder at start.
+    let bundled = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("bundled-plugins")));
+    let off_limits = OffLimits::new(&data_dir, bundled.as_deref());
     let net_cfg = netctl::network_config(&settings, IpFilterService::new(data_dir.join("ipfilter")).active_file(&settings.ip_filter));
     let rqbit = Arc::new(
         RqbitEngine::new(RqbitConfig {
@@ -124,6 +128,7 @@ async fn run() -> Result<(), String> {
             blocklist_file: net_cfg.blocklist_file,
             // Before anything can connect: the guard's own loop starts only later.
             held: drift_core::guard::holds_at_start(&settings.vpn_guard),
+            off_limits: off_limits.clone(),
         })
         .await
         .map_err(|e| format!("couldn't start the torrent engine: {e}"))?,
@@ -141,9 +146,9 @@ async fn run() -> Result<(), String> {
         store,
         settings: settings.clone(),
         secrets: Secrets::open(data_dir.join("secrets.json")),
-        // Next to the program: the first-party search sources, installed into the data folder at start.
-        plugins: drift_core::plugins::Host::at_with_bundled(&data_dir, std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("bundled-plugins"))).as_deref()),
+        plugins: drift_core::plugins::Host::at_with_bundled(&data_dir, bundled.as_deref()),
         data_dir,
+        off_limits,
     });
     svc.switch_off_unapproved_plugins();
     svc.migrate_search_to_plugins().await;

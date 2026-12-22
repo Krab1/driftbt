@@ -32,7 +32,7 @@ By default it listens on this computer only. To use it from your phone or laptop
 - **Best:** keep `127.0.0.1` and put it behind your VPN (WireGuard, Tailscale) or an HTTPS reverse proxy (Caddy, nginx) that forwards to it.
 - **Directly on your LAN:** `--bind 0.0.0.0:8793`. The server warns when you do this. It speaks plain http, so the token and your torrent list can be read by anyone on that network. TLS is not built in yet.
 
-Every `/api/...` call except `/api/health` needs `Authorization: Bearer <token>`. There is no cookie, so a web page on another site can't ride on your session. Anyone who has the token controls the server: treat it like a password, and delete `server.json` (then restart) to make a new one.
+Every `/api/...` call except `/api/health` needs `Authorization: Bearer <token>`. There is no cookie, so a web page on another site can't ride on your session. Anyone who has the token controls the server, and can have files written to any folder its account can write to, except Drift's own data (the `downloads` folder in it is fine) and the Windows startup folders. So treat the token like a login on that machine, run the server under an account that can write only where it needs to, and delete `server.json` (then restart) to make a new one.
 
 ## What doesn't work remotely
 

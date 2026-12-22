@@ -215,6 +215,9 @@ fn main() {
                 }
             }
             let download_dir = settings.download_dir.clone().unwrap_or_else(|| data_dir.join("downloads"));
+            // The first-party search sources ship inside the app and are installed into the data folder at every start.
+            let bundled = app.path().resource_dir().ok().map(|d| d.join("bundled-plugins"));
+            let off_limits = drift_core::off_limits::OffLimits::new(&data_dir, bundled.as_deref());
 
             // DRIFT_FAKE=<n> runs the UI against n fake torrents, no network.
             let demo = std::env::var("DRIFT_FAKE").ok().and_then(|v| v.parse::<usize>().ok());
@@ -244,6 +247,7 @@ fn main() {
                         blocklist_file: net.blocklist_file,
                         // Before anything can connect: the guard's own loop starts only later.
                         held: drift_core::guard::holds_at_start(&settings.vpn_guard),
+                        off_limits: off_limits.clone(),
                     }))
                     .map_err(|e| format!("couldn't start the torrent engine: {e}"))?;
                     let real = Arc::new(real);
@@ -278,9 +282,9 @@ fn main() {
                 store,
                 settings: settings.clone(),
                 secrets: drift_core::search::config::Secrets::open(data_dir.join("secrets.json")),
-                // The first-party search sources ship inside the app and are installed into the data folder here.
-                plugins: drift_core::plugins::Host::at_with_bundled(&data_dir, app.path().resource_dir().ok().map(|d| d.join("bundled-plugins")).as_deref()),
+                plugins: drift_core::plugins::Host::at_with_bundled(&data_dir, bundled.as_deref()),
                 data_dir: data_dir.clone(),
+                off_limits,
             });
             svc.switch_off_unapproved_plugins();
             // Moves the old built-in search settings (Internet Archive, Torznab indexers and keys) into their plugins.

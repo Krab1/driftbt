@@ -25,6 +25,7 @@ use crate::errors::plain_error;
 use crate::existing::{self, Refused, Wanted};
 use crate::fsmove::{self, Settled, Side};
 use crate::model::*;
+use crate::off_limits::{saves_inside, OffLimits};
 
 #[derive(Clone)]
 pub struct RqbitConfig {
@@ -42,11 +43,13 @@ pub struct RqbitConfig {
     pub blocklist_file: Option<PathBuf>,
     /// Starts held (see `TorrentEngine::set_held`): the saved torrents come back paused.
     pub held: bool,
+    /// Where no torrent may be added or moved to, besides `persistence_dir`.
+    pub off_limits: OffLimits,
 }
 
 impl Default for RqbitConfig {
     fn default() -> Self {
-        Self { output_dir: PathBuf::new(), listen: None, dht: true, upnp: false, persistence_dir: None, proxy: None, blocklist_file: None, held: false }
+        Self { output_dir: PathBuf::new(), listen: None, dht: true, upnp: false, persistence_dir: None, proxy: None, blocklist_file: None, held: false, off_limits: OffLimits::default() }
     }
 }
 
@@ -210,21 +213,6 @@ fn is_astray(h: &ManagedTorrent) -> bool {
 /// Whether the torrent is held on a share its name led to (see `on_share_of_name`).
 fn held_on_share(h: &ManagedTorrent) -> bool {
     is_astray(h) && on_share_of_name(h.output_folder(), h.name().as_deref())
-}
-
-/// Whether any of `files` in `folder` would be in `own`. That is where the torrent list and the notes on moves are, which the
-/// next start trusts.
-// ponytail: compares real paths, so a network share of this same disk gets past it; compare volume and file ids if it matters.
-fn saves_inside(folder: &Path, files: &[&Path], own: &Path) -> bool {
-    let Ok(own) = std::fs::canonicalize(own) else { return false };
-    let folders: HashSet<PathBuf> = files.iter().filter_map(|f| folder.join(f).parent().map(Path::to_path_buf)).chain([folder.to_path_buf()]).collect();
-    folders.iter().any(|f| {
-        // What doesn't exist yet can't be `own` or lead into it, so the nearest folder that does exist tells.
-        let Ok(f) = std::path::absolute(f) else { return false };
-        let real = f.ancestors().find_map(|a| Some((std::fs::canonicalize(a).ok()?, f.strip_prefix(a).ok()?)));
-        // Except with a `..` after it, which only Windows has resolved by now.
-        real.is_some_and(|(r, rest)| r.starts_with(&own) || rest.components().any(|c| c == std::path::Component::ParentDir))
-    })
 }
 
 /// `folder` in a form to compare, whatever way it is written and whether it exists or not.
@@ -1732,12 +1720,17 @@ impl RqbitEngine {
         self.cfg.lock().unwrap().persistence_dir.clone()
     }
 
-    /// An error if any of `files` in `folder` would land in Drift's own session folder (see `saves_inside`).
+    /// An error if any of `files` in `folder` would land in Drift's own folders or a startup folder (see `off_limits`).
     fn not_our_own<'a>(&self, folder: &Path, files: impl Iterator<Item = &'a Path>) -> Result<()> {
-        match self.persistence_dir() {
-            Some(own) if saves_inside(folder, &files.collect::<Vec<_>>(), &own) => Err(EngineError::Backend(super::OWN_FOLDER.into())),
-            _ => Ok(()),
+        let (session, off) = {
+            let cfg = self.cfg.lock().unwrap();
+            (cfg.persistence_dir.clone(), cfg.off_limits.clone())
+        };
+        let files: Vec<&Path> = files.collect();
+        if off.hold_any(folder, &files) || session.is_some_and(|own| saves_inside(folder, &files, &own)) {
+            return Err(EngineError::Backend(super::OWN_FOLDER.into()));
         }
+        Ok(())
     }
 
     /// Something is left to do for a move after `wait`, besides what is already planned.
@@ -4724,17 +4717,18 @@ mod tests {
         std::fs::create_dir_all(root.join("src/state/moves")).unwrap();
         std::fs::write(root.join("src/state/moves/x.json"), payload()).unwrap();
         let torrent = create_torrent(&root.join("src"), CreateTorrentOptions::default(), &BlockingSpawner::new(1)).await.unwrap().as_bytes().unwrap();
-        let engine = RqbitEngine::new(RqbitConfig { persistence_dir: Some(state.clone()), ..engine_cfg(&root.join("dl"), None) }).await.unwrap();
+        let off_limits = OffLimits::new(&root.join("data"), None);
+        let engine = RqbitEngine::new(RqbitConfig { persistence_dir: Some(state.clone()), off_limits, ..engine_cfg(&root.join("dl"), None) }).await.unwrap();
         let add = async |dir: PathBuf| {
             let mut req = AddRequest::new(AddSource::FileBytes(torrent.to_vec()));
             (req.output_dir, req.paused) = (Some(dir), true);
             engine.add(req).await
         };
-        let mut own = vec![state.clone(), state.join("new/folder"), root.join("dl/../state"), root.clone()];
+        let mut own = vec![state.clone(), state.join("new/folder"), root.join("dl/../state"), root.clone(), root.join("data/plugins")];
         if cfg!(windows) {
             own.push(root.join("STATE"));
         }
-        let refused = |e: EngineError| crate::errors::ApiError::from(e).message.contains("Drift keeps its own data");
+        let refused = |e: EngineError| crate::errors::ApiError::from(e).message.contains("Drift doesn't save into its own folders");
         for dir in &own {
             assert!(add(dir.clone()).await.is_err_and(refused), "{}", dir.display());
         }

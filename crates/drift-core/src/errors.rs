@@ -40,6 +40,11 @@ impl ApiError {
         Self { code, message: message.to_string(), detail: None }
     }
 
+    /// The folder is one of `off_limits`.
+    pub fn off_limits() -> Self {
+        Self::new("invalid_input", "Drift doesn't save into its own folders or the Windows startup folder. Choose another one.")
+    }
+
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
         self
@@ -75,7 +80,7 @@ impl From<crate::engine::EngineError> for ApiError {
                     return Self::new("engine", "Drift is still moving this torrent. Try again when that is done.").with_detail(raw);
                 }
                 if raw.contains(crate::engine::OWN_FOLDER) {
-                    return Self::new("engine", "Drift keeps its own data in that folder. Choose another one.").with_detail(raw);
+                    return Self::off_limits().with_detail(raw);
                 }
                 if raw.contains(crate::engine::OLD_COPY) {
                     return Self::new("engine", "Another program is using an old copy of this torrent's files, or its drive is away. Close the program or connect the drive, then try again. You can also remove the torrent without its files.").with_detail(raw);

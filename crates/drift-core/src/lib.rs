@@ -17,6 +17,7 @@ pub mod library;
 pub mod manager;
 pub mod model;
 pub mod netctl;
+pub mod off_limits;
 pub mod open_args;
 pub mod playlist;
 pub mod plugins;

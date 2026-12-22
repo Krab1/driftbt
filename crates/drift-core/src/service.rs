@@ -12,6 +12,7 @@ use crate::errors::ApiError;
 use crate::manager::{Manager, SharedSettings};
 use crate::model::{AddRequest, AddSource, TorrentId, TorrentPreview};
 use crate::netctl::{NetControl, Refresh};
+use crate::off_limits::OffLimits;
 use crate::playlist;
 use crate::search::{self, config::Secrets, SearchQuery, SearchReport};
 use crate::settings::{Settings, SettingsStore};
@@ -25,6 +26,8 @@ pub struct Service {
     pub secrets: Secrets,
     pub plugins: Arc<crate::plugins::Host>,
     pub data_dir: PathBuf,
+    /// Where nobody may have torrents saved or moved to.
+    pub off_limits: OffLimits,
 }
 
 /// What the user wants to add. `only_files` limits the download to those file indices.
@@ -74,11 +77,33 @@ impl Service {
         Ok(self.manager.add_later(req, category, Vec::new()).await?)
     }
 
+    /// Moves a torrent's files to `dest`. The engine looks at every single file too; this refuses before a folder is made.
+    pub async fn relocate(&self, id: &TorrentId, dest: &str) -> Result<(), ApiError> {
+        let dest = Path::new(dest.trim());
+        if self.off_limits.holds(dest) {
+            return Err(ApiError::off_limits());
+        }
+        Ok(self.manager.relocate(id, dest).await?)
+    }
+
+    /// Whether `new` names a folder that is off limits. One that is in force already may stay, or nothing else could be
+    /// saved any more; torrents are refused there all the same.
+    fn wants_off_limits(&self, new: &Settings) -> bool {
+        fn folders(s: &Settings) -> impl Iterator<Item = &PathBuf> {
+            [&s.download_dir, &s.move_on_complete, &s.watch_dir].into_iter().chain(s.categories.iter().map(|c| &c.save_path)).flatten()
+        }
+        let now = self.settings.lock().unwrap().clone();
+        folders(new).any(|f| !folders(&now).any(|n| n == f) && self.off_limits.holds(f))
+    }
+
     /// Saves and applies new settings. Returns the settings that were in force before, so the caller can react to
     /// what changed (the desktop app syncs its autostart entry). A failed network change puts everything back.
     pub async fn apply_settings(&self, new: Settings) -> Result<Settings, ApiError> {
         // Checked and held to range first: what is stored (and handed back to the caller) is the checked copy.
         let new = new.checked().map_err(|m| ApiError::new("invalid_input", &m))?;
+        if self.wants_off_limits(&new) {
+            return Err(ApiError::off_limits());
+        }
         let fail = |what: &str, e: &dyn std::fmt::Display| {
             eprintln!("{what}: {e}");
             ApiError::new("settings", "Couldn't save your settings. Check that the app data folder is writable.")

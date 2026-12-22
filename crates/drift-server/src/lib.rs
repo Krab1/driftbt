@@ -210,7 +210,7 @@ struct RelocateBody {
 }
 
 async fn move_files(State(s): State<S>, Path(id): Path<String>, Json(b): Json<RelocateBody>) -> Res<()> {
-    Ok(Json(s.svc.manager.relocate(&TorrentId(id), std::path::Path::new(b.dest.trim())).await?))
+    Ok(Json(s.svc.relocate(&TorrentId(id), &b.dest).await?))
 }
 
 async fn recheck(State(s): State<S>, Path(id): Path<String>) -> Res<()> {
@@ -463,6 +463,7 @@ mod tests {
             secrets: Secrets::open(dir.join("secrets.json")),
             plugins: drift_core::plugins::Host::at(&dir),
             data_dir: dir.clone(),
+            off_limits: drift_core::off_limits::OffLimits::new(&dir, None),
         });
         let (tx, _) = broadcast::channel(8);
         let shared = Arc::new(Shared { svc, token: TOKEN.into(), events: tx, guard: Mutex::new(GuardStatus { state: drift_core::guard::Verdict::Off, paused: 0 }), ui_dir: None });
@@ -562,6 +563,38 @@ mod tests {
         assert_eq!((st, e["code"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")));
         let (st, e) = call(&app, "POST", "/api/torrents", Some(TOKEN), Some(serde_json::json!({ "input": { "kind": "magnet", "value": "garbage" } }))).await;
         assert_eq!((st, e["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_input")));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// With the token anybody could otherwise have a torrent put a program where it runs at the next start.
+    #[tokio::test]
+    async fn torrents_are_not_sent_to_drifts_own_folders_or_the_startup_folder() {
+        let (app, dir) = app("off-limits");
+        let magnet = serde_json::json!({ "input": { "kind": "magnet", "value": format!("magnet:?xt=urn:btih:{HASH}") } });
+        let (_, id) = call(&app, "POST", "/api/torrents", Some(TOKEN), Some(magnet)).await;
+        let to = format!("/api/torrents/{}/move", id.as_str().unwrap());
+        let (_, before) = call(&app, "GET", "/api/settings", Some(TOKEN), None).await;
+
+        let mut bad = vec![dir.join("plugins").join("evil"), dir.clone(), dir.join("downloads").join("..").join("session")];
+        #[cfg(windows)]
+        bad.push(std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap()).join(r"Microsoft\Windows\Start Menu\Programs\Startup"));
+        for folder in &bad {
+            let refused = |(st, e): (StatusCode, serde_json::Value)| assert_eq!((st, e["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_input")), "{}: {e}", folder.display());
+            refused(call(&app, "POST", &to, Some(TOKEN), Some(serde_json::json!({ "dest": folder }))).await);
+            for key in ["download_dir", "move_on_complete", "watch_dir", "categories"] {
+                let mut s = before.clone();
+                s[key] = if key == "categories" { serde_json::json!([{ "name": "x", "save_path": folder }]) } else { serde_json::json!(folder) };
+                refused(call(&app, "PUT", "/api/settings", Some(TOKEN), Some(s)).await);
+            }
+        }
+        assert!(!dir.join("plugins").join("evil").exists(), "not even the folder is made");
+        assert_eq!(call(&app, "GET", "/api/settings", Some(TOKEN), None).await.1, before);
+
+        // Any other folder may still be chosen, also the default one of the server, which is in its data folder.
+        let mut s = before;
+        s["download_dir"] = serde_json::json!(dir.join("downloads"));
+        s["move_on_complete"] = serde_json::json!(std::env::temp_dir().join("drift-elsewhere"));
+        assert_eq!(call(&app, "PUT", "/api/settings", Some(TOKEN), Some(s)).await.0, StatusCode::OK);
         std::fs::remove_dir_all(dir).ok();
     }
 

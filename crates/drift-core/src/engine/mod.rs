@@ -35,8 +35,8 @@ pub enum EngineError {
     Backend(String),
 }
 
-/// Part of the `Backend` text when a torrent would be saved where Drift keeps its own files.
-pub const OWN_FOLDER: &str = "the folder is inside Drift's own session folder";
+/// Part of the `Backend` text when a torrent would be saved in one of Drift's own folders or a startup folder.
+pub const OWN_FOLDER: &str = "the folder is off limits for torrents";
 
 /// Part of the `Backend` text when a file that isn't the torrent's is where one of its files would go.
 pub const TAKEN: &str = "a file of something else is there already";

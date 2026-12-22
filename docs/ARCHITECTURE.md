@@ -88,6 +88,9 @@ Simulator plugins (kind `simulator`): `core::simulator::run` (spawned in the com
 
 Dependencies point one way: `commands → core → (engine trait, store trait)`; `rqbit.rs`, `store/json.rs`, `platform/*` implement or sit beside them. `core` imports nothing from Tauri or librqbit.
 
+## Folders that are off limits
+`core::off_limits::OffLimits` (built once in each composition root) knows the folders no torrent may be saved in: the data folder except `downloads` in it, the plugins that come with the program, and the Startup folders of this user and of everybody. `Service` refuses them as a move target or a folder setting (`invalid_input`), and the engine refuses any add or move of which a single file would land there. Folders are compared by real name and by volume and file number, so links, other spellings and a share of the same disk don't get past it. A folder that was already set stays set, but torrents are refused there.
+
 ## Contract: `TorrentEngine` (owned by `core`)
 
 ```rust

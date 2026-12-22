@@ -43,7 +43,7 @@ pub async fn pause_torrent(state: State<'_, AppState>, id: TorrentId) -> ApiResu
 
 #[tauri::command]
 pub async fn move_torrent(state: State<'_, AppState>, id: TorrentId, dest: String) -> ApiResult<()> {
-    Ok(state.manager.relocate(&id, Path::new(dest.trim())).await?)
+    state.svc.relocate(&id, &dest).await
 }
 
 #[tauri::command]
