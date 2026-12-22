@@ -2,13 +2,14 @@ import { expect, test } from "vitest";
 import { settingsSaver } from "./settingsSaver";
 
 function backend() {
-  const state = { stored: { theme: "system", upnp: false, list: [] as number[] }, fail: false };
+  const state = { stored: { theme: "system", upnp: false, list: [] as number[] }, fail: false, sent: [] as object[] };
   const save = settingsSaver(
     async () => ({ ...state.stored }),
-    async (s) => {
+    async (patch) => {
+      state.sent.push(patch);
       await new Promise((r) => setTimeout(r, 1));
       if (state.fail) throw new Error("refused");
-      return (state.stored = s);
+      return (state.stored = { ...state.stored, ...patch });
     },
   );
   return { state, save };
@@ -19,6 +20,15 @@ test("a change keeps what was stored since this window last read", async () => {
   state.stored.upnp = true; // set by another client
   await save({ theme: "dark" });
   expect(state.stored).toEqual({ theme: "dark", upnp: true, list: [] });
+});
+
+test("only the changed fields are sent, so another client's change on the way is kept", async () => {
+  const { state, save } = backend();
+  const saving = [save({ theme: "dark" }), save((s) => ({ list: [...s.list, 1] }))];
+  setTimeout(() => (state.stored.upnp = true), 0); // set by another client meanwhile
+  await Promise.all(saving);
+  expect(state.sent).toEqual([{ theme: "dark" }, { list: [1] }]);
+  expect(state.stored.upnp).toBe(true);
 });
 
 test("overlapping saves build on each other", async () => {

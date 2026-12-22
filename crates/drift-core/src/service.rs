@@ -28,6 +28,8 @@ pub struct Service {
     pub data_dir: PathBuf,
     /// Where nobody may have torrents saved or moved to.
     pub off_limits: OffLimits,
+    /// Held while settings are changed: one change at a time, each on top of the one before.
+    pub changing: tokio::sync::Mutex<()>,
 }
 
 /// What the user wants to add. `only_files` limits the download to those file indices.
@@ -96,9 +98,29 @@ impl Service {
         folders(new).any(|f| !folders(&now).any(|n| n == f) && self.off_limits.holds(f))
     }
 
-    /// Saves and applies new settings. Returns the settings that were in force before, so the caller can react to
+    /// Changes only the settings named in `patch` (top-level fields, each replaced as a whole; null is a value), so a client
+    /// can't put back old values of the others. Everything else is as for `apply_settings`.
+    pub async fn patch_settings(&self, patch: serde_json::Map<String, serde_json::Value>) -> Result<Settings, ApiError> {
+        let _one = self.changing.lock().await;
+        let mut all = serde_json::to_value(&*self.settings.lock().unwrap()).unwrap_or_default();
+        for (field, value) in patch {
+            match all.get_mut(&field) {
+                Some(old) if field != "schema" => *old = value,
+                _ => return Err(ApiError::new("invalid_input", "Drift has no setting of that name.").with_detail(field)),
+            }
+        }
+        let new = serde_json::from_value(all).map_err(|e| ApiError::new("invalid_input", "That isn't a usable value for this setting.").with_detail(e.to_string()))?;
+        self.apply(new).await
+    }
+
+    /// Saves and applies a whole set of new settings. Returns the settings that were in force before, so the caller can react to
     /// what changed (the desktop app syncs its autostart entry). A failed network change puts everything back.
     pub async fn apply_settings(&self, new: Settings) -> Result<Settings, ApiError> {
+        let _one = self.changing.lock().await;
+        self.apply(new).await
+    }
+
+    async fn apply(&self, new: Settings) -> Result<Settings, ApiError> {
         // Checked and held to range first: what is stored (and handed back to the caller) is the checked copy.
         let new = new.checked().map_err(|m| ApiError::new("invalid_input", &m))?;
         if self.wants_off_limits(&new) {

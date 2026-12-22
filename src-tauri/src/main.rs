@@ -264,6 +264,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         plugins: drift_core::plugins::Host::at_with_bundled(&data_dir, bundled.as_deref()),
         data_dir: data_dir.clone(),
         off_limits,
+        changing: Default::default(),
     });
     svc.switch_off_unapproved_plugins();
     // Moves the old built-in search settings (Internet Archive, Torznab indexers and keys) into their plugins.
@@ -463,7 +464,7 @@ fn main() {
             commands::check_update,
             commands::install_update,
             commands::get_settings,
-            commands::set_settings,
+            commands::patch_settings,
             commands::set_native_text,
         ])
         .build(tauri::generate_context!())

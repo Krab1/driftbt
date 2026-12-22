@@ -182,6 +182,7 @@ async fn run() -> Result<(), String> {
         plugins: drift_core::plugins::Host::at_with_bundled(&data_dir, bundled.as_deref()),
         data_dir,
         off_limits,
+        changing: Default::default(),
     });
     svc.switch_off_unapproved_plugins();
     svc.migrate_search_to_plugins().await;

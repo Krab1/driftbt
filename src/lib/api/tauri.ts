@@ -93,7 +93,7 @@ export const tauriApi: Api = {
   setPluginSecret: (id, key, value) => call("set_plugin_secret", { id, key, value }),
   pluginLog: (id) => call("plugin_log", { id }),
   getSettings: () => call("get_settings"),
-  setSettings: (settings) => call("set_settings", { settings }),
+  patchSettings: (patch) => call("patch_settings", { patch }),
   setNativeText: (text) => call("set_native_text", text),
   onSnapshot: on<Torrent[]>("snapshot"),
   pickFolder: async (current) => {

@@ -49,7 +49,7 @@ $env:DRIFT_CDP_PORT='9222'; Start-Process target\debug\drift.exe
 node scripts/cdp.mjs eval "window.__TAURI_INTERNALS__.invoke('list_torrents')"   # real IPC
 node scripts/cdp.mjs shot out.png                                               # screenshot of the real window
 ```
-`eval` runs JS in the page (wrap `await` in an async IIFE). Use a throwaway download folder (set it with `set_settings`) and restore the user's setting afterwards. Pure-UI work can use the browser mock instead: open the Vite URL with `?n=1000`.
+`eval` runs JS in the page (wrap `await` in an async IIFE). Use a throwaway download folder (set it with `patch_settings`) and restore the user's setting afterwards. Pure-UI work can use the browser mock instead: open the Vite URL with `?n=1000`.
 
 ## Definition of done (every task)
 Acceptance criteria met · tests pass · `cargo clippy -D warnings` and `npm run check` clean · docs updated · UI checked in the running app · task ticked in ROADMAP.

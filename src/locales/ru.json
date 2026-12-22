@@ -566,6 +566,8 @@
   "Show Drift": "Показать Drift",
   "Quit": "Выйти",
   "Download complete": "Загрузка завершена",
+  "Drift has no setting of that name.": "В Drift нет настройки с таким именем.",
+  "That isn't a usable value for this setting.": "Это значение не подходит для этой настройки.",
   "Those labels aren't valid.": "Эти подписи недопустимы.",
   "Couldn't update the tray menu.": "Не удалось обновить меню в трее.",
   "Remove {name}": "Удалить {name}",

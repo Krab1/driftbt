@@ -127,7 +127,7 @@ pub fn router(shared: S) -> Router {
         .route("/torrents/{id}/files", put(set_files))
         .route("/torrents/{id}/details", get(details))
         .route("/torrents/{id}/playlist", post(playlist))
-        .route("/settings", get(get_settings).put(put_settings))
+        .route("/settings", get(get_settings).put(put_settings).patch(patch_settings))
         .route("/limits", get(limits))
         .route("/guard", get(guard))
         .route("/adapters", get(adapters))
@@ -331,6 +331,11 @@ async fn put_settings(State(s): State<S>, Json(new): Json<Settings>) -> Res<Sett
     Ok(Json(s.svc.settings.lock().unwrap().clone()))
 }
 
+async fn patch_settings(State(s): State<S>, Json(patch): Json<serde_json::Map<String, serde_json::Value>>) -> Res<Settings> {
+    s.svc.patch_settings(patch).await?;
+    Ok(Json(s.svc.settings.lock().unwrap().clone()))
+}
+
 async fn limits(State(s): State<S>) -> Json<LimitsStatus> {
     Json(s.svc.manager.limits_status())
 }
@@ -468,6 +473,7 @@ mod tests {
             plugins: drift_core::plugins::Host::at(&dir),
             data_dir: dir.clone(),
             off_limits: drift_core::off_limits::OffLimits::new(&dir, None),
+            changing: Default::default(),
         });
         let (tx, _) = broadcast::channel(8);
         let shared = Arc::new(Shared { svc, token: TOKEN.into(), events: tx, guard: Mutex::new(GuardStatus { state: drift_core::guard::Verdict::Off, paused: 0 }), ui_dir: None, stopping: Default::default() });
@@ -599,6 +605,45 @@ mod tests {
         s["download_dir"] = serde_json::json!(dir.join("downloads"));
         s["move_on_complete"] = serde_json::json!(std::env::temp_dir().join("drift-elsewhere"));
         assert_eq!(call(&app, "PUT", "/api/settings", Some(TOKEN), Some(s)).await.0, StatusCode::OK);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Two browsers, or a browser and a script: neither puts back what the other one changed.
+    #[tokio::test]
+    async fn a_settings_patch_changes_only_the_fields_it_names() {
+        let (app, dir) = app("patch");
+        let patch = async |v: serde_json::Value| call(&app, "PATCH", "/api/settings", Some(TOKEN), Some(v)).await;
+        let (st, saved) = patch(serde_json::json!({ "theme": "dark", "categories": [{ "name": "Linux", "save_path": null }] })).await;
+        assert_eq!((st, &saved["theme"], &saved["categories"][0]["name"]), (StatusCode::OK, &"dark".into(), &"Linux".into()), "{saved}");
+
+        // At the same moment, many times over: every change is kept, in memory and on disk.
+        for n in 1..=20 {
+            let (a, b, c) = tokio::join!(patch(serde_json::json!({ "down_limit_kib": n })), patch(serde_json::json!({ "up_limit_kib": n })), patch(serde_json::json!({ "min_seed_minutes": n })));
+            assert!([a.0, b.0, c.0].iter().all(|s| *s == StatusCode::OK));
+            let (_, now) = call(&app, "GET", "/api/settings", Some(TOKEN), None).await;
+            assert_eq!([&now["down_limit_kib"], &now["up_limit_kib"], &now["min_seed_minutes"]], [&serde_json::json!(n); 3]);
+            let disk: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("settings.json")).unwrap()).unwrap();
+            assert_eq!(disk, now);
+            assert_eq!(now["theme"], "dark");
+        }
+
+        // A null is a value here: it empties the field.
+        assert_eq!(patch(serde_json::json!({ "listen_port": 5000 })).await.1["listen_port"], 5000);
+        assert_eq!(patch(serde_json::json!({ "listen_port": null })).await.1["listen_port"], serde_json::Value::Null);
+
+        // What is wrong changes nothing, the right half of it neither, and the usual checks apply.
+        let (_, before) = call(&app, "GET", "/api/settings", Some(TOKEN), None).await;
+        for bad in [
+            serde_json::json!({ "theme": "light", "no_such_setting": 1 }),
+            serde_json::json!({ "theme": "light", "up_limit_kib": "9" }),
+            serde_json::json!({ "theme": "light", "schema": 7 }),
+            serde_json::json!({ "theme": "light", "listen_port": 0 }),
+            serde_json::json!({ "theme": "light", "download_dir": dir.join("plugins") }),
+        ] {
+            let (st, e) = patch(bad.clone()).await;
+            assert_eq!((st, e["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_input")), "{bad}: {e}");
+        }
+        assert_eq!(call(&app, "GET", "/api/settings", Some(TOKEN), None).await.1, before);
         std::fs::remove_dir_all(dir).ok();
     }
 

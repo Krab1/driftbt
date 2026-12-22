@@ -40,7 +40,7 @@ export interface DraftFile {
 
 const save = settingsSaver<Settings>(
   () => api.getSettings(),
-  (s) => api.setSettings(s),
+  (patch) => api.patchSettings(patch),
 );
 
 let nextToast = 1;

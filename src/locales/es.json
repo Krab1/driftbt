@@ -559,6 +559,8 @@
   "Show Drift": "Mostrar Drift",
   "Quit": "Salir",
   "Download complete": "Descarga completada",
+  "Drift has no setting of that name.": "Drift no tiene ningún ajuste con ese nombre.",
+  "That isn't a usable value for this setting.": "Ese valor no sirve para este ajuste.",
   "Those labels aren't valid.": "Esas etiquetas no son válidas.",
   "Couldn't update the tray menu.": "No se pudo actualizar el menú de la bandeja.",
   "Remove {name}": "Quitar {name}",

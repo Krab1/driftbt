@@ -334,8 +334,8 @@ pub fn set_native_text(state: State<'_, crate::NativeText>, show: String, settin
 }
 
 #[tauri::command]
-pub async fn set_settings(state: State<'_, AppState>, settings: Settings) -> ApiResult<Settings> {
-    let before = state.svc.apply_settings(settings).await?;
+pub async fn patch_settings(state: State<'_, AppState>, patch: serde_json::Map<String, serde_json::Value>) -> ApiResult<Settings> {
+    let before = state.svc.patch_settings(patch).await?;
     // What was stored: the checked copy, which can differ from what was sent (numbers held to range).
     let settings = state.settings.lock().unwrap().clone();
     if before.start_with_windows != settings.start_with_windows {

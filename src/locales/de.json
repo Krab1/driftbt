@@ -552,6 +552,8 @@
   "Show Drift": "Drift anzeigen",
   "Quit": "Beenden",
   "Download complete": "Download abgeschlossen",
+  "Drift has no setting of that name.": "Drift hat keine Einstellung mit diesem Namen.",
+  "That isn't a usable value for this setting.": "Das ist kein gültiger Wert für diese Einstellung.",
   "Those labels aren't valid.": "Diese Beschriftungen sind ungültig.",
   "Couldn't update the tray menu.": "Das Menü im Infobereich konnte nicht aktualisiert werden.",
   "Remove {name}": "{name} entfernen",
