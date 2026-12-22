@@ -196,8 +196,9 @@ pub struct Manager {
     state: Mutex<State>,
 }
 
+/// While a torrent is checked, its progress counts verified bytes: all of them is not yet a finished download.
 fn complete(t: &TorrentStats) -> bool {
-    t.total_bytes > 0 && t.progress_bytes >= t.total_bytes
+    t.state != TorrentState::Checking && t.total_bytes > 0 && t.progress_bytes >= t.total_bytes
 }
 
 fn now_secs() -> u64 {
@@ -1167,6 +1168,31 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         panic!("timed out waiting for {what}");
+    }
+
+    #[tokio::test]
+    async fn a_torrent_being_checked_has_not_finished() {
+        let (engine, m, settings) = setup(0);
+        settings.lock().unwrap().move_on_complete = Some("D:/done".into());
+        let a = m.add(mag(1), None, vec![]).await.unwrap();
+        let total = engine.list().await.unwrap()[0].total_bytes;
+        // A check starts from nothing, so the torrent has been seen incomplete by now.
+        m.tick().await.unwrap();
+        engine.force_state(&a, TorrentState::Checking);
+        engine.set_progress(&a, total);
+        let v = m.tick().await.unwrap();
+        assert!(m.take_finished().is_empty() && !m.has_pending_moves(), "a check counts verified bytes, not a finished download");
+        assert_eq!(v[0].finished_at, None);
+
+        engine.force_state(&a, TorrentState::Downloading);
+        engine.set_progress(&a, total / 2);
+        m.tick().await.unwrap();
+        engine.force_state(&a, TorrentState::Seeding);
+        engine.set_progress(&a, total);
+        m.tick().await.unwrap();
+        m.tick().await.unwrap();
+        assert_eq!(m.take_finished(), [a]);
+        assert!(m.has_pending_moves());
     }
 
     #[tokio::test(flavor = "multi_thread")]

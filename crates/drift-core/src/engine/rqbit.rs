@@ -1283,7 +1283,12 @@ fn stats_from(h: &ManagedTorrent, s: &librqbit::TorrentStats) -> TorrentStats {
         None => (0, 0, 0),
     };
     // librqbit's own ETA field is private, so derive it from the current speed.
-    let remaining = s.total_bytes.saturating_sub(s.progress_bytes);
+    // A check paused part way shows as plain Paused, so its count of checked bytes must not read as downloaded ones.
+    let progress_bytes = match s.state {
+        TorrentStatsState::Initializing { paused: true } => 0,
+        _ => s.progress_bytes,
+    };
+    let remaining = s.total_bytes.saturating_sub(progress_bytes);
     let eta_secs = (state == TorrentState::Downloading && down_bps > 0).then(|| remaining / down_bps);
     let id = id_of(h);
     TorrentStats {
@@ -1293,7 +1298,7 @@ fn stats_from(h: &ManagedTorrent, s: &librqbit::TorrentStats) -> TorrentStats {
         error: plain_error(s.error.as_deref()),
         error_detail: s.error.clone(),
         total_bytes: s.total_bytes,
-        progress_bytes: s.progress_bytes,
+        progress_bytes,
         uploaded_bytes: s.uploaded_bytes,
         down_bps,
         up_bps,

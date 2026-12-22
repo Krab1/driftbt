@@ -90,6 +90,11 @@ impl FakeEngine {
         }
     }
 
+    /// Test helper: put a torrent in any state, e.g. being checked.
+    pub fn force_state(&self, id: &TorrentId, to: TorrentState) {
+        self.set_state(id, |_| true, to).expect("known torrent");
+    }
+
     /// Test helper: the data on disk is now `bytes` (files deleted or damaged while the app was closed).
     pub fn set_progress(&self, id: &TorrentId, bytes: u64) {
         if let Some(e) = self.inner.lock().unwrap().torrents.get_mut(id) {

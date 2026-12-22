@@ -35,7 +35,8 @@ const QUIET_ROUNDS: u8 = 3;
 /// paused by the user or stopped by an error is not waited for.
 fn unfinished(t: &TorrentView) -> bool {
     let s = &t.stats;
-    let incomplete = s.total_bytes == 0 || s.progress_bytes < s.total_bytes;
+    // A check counts verified bytes, so a full count there is not a finished download.
+    let incomplete = s.state == TorrentState::Checking || s.total_bytes == 0 || s.progress_bytes < s.total_bytes;
     incomplete && matches!(s.state, TorrentState::Downloading | TorrentState::Queued | TorrentState::Checking)
 }
 
@@ -180,6 +181,11 @@ mod tests {
         let mut idle = Watcher::default();
         assert_eq!(idle.observe(&[t(TorrentState::Downloading, 10)], false), None);
         assert_eq!(settle(&mut idle, &[], false), None);
+    }
+
+    #[test]
+    fn a_check_that_has_counted_every_byte_is_still_unfinished() {
+        assert!(any_unfinished(&[t(TorrentState::Checking, 100)]));
     }
 
     #[test]
