@@ -151,6 +151,8 @@ Bugs found by the real-app run and fixed: ticker task spawned before the app sta
 | [x] FIX-35 (the dialog's sources live in the store; what arrives while it is open or adding joins them. Unit test; checked in the browser mock) | A magnet or .torrent opened while the Add dialog was open was lost | Both are in the dialog |
 | [x] FIX-39 (file bytes are no longer deep state. Mock: a 3 MB file opens with its preview in under 1 s) | A large .torrent froze the Add dialog | No freeze |
 | [x] FIX-36 (frontend half: the form starts from the torrent's goal, Save waits for a change, minutes are rounded. Unit test; checked in the mock. The desktop and server backends do not send the goal yet (TorrentView needs a goal field): until then neither choice is ticked) | The Seeding goal dialog hid the current goal and Save erased it | An untouched dialog can't wipe the goal; shown once the backend sends it |
+| [x] FIX-37 (the scroll offset follows the new list element. Checked in the mock, 1,000 rows) | The list could be blank after a search with no matches | Rows show |
+| [x] FIX-38 (Space and Delete need a row the view shows. Checked in the mock) | Space/Delete acted on a selected torrent the filter hid | Nothing happens |
 
 ## Working agreements for agents
 - Pick the first `[ ]` task whose dependencies are done; mark `[~]` before you start.

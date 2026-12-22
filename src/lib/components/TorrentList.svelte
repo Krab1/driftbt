@@ -24,6 +24,11 @@
 
   const heads = $derived<{ key: SortKey; label: string; col?: Column["key"] }[]>([{ key: "name", label: N_("Name") }, ...columns.shown.map((c) => ({ key: c.key, label: c.label, col: c.key }))]);
 
+  // A new viewport (the list was empty or nothing matched) starts at the top; the old offset would leave it blank.
+  $effect(() => {
+    if (viewport) scrollTop = viewport.scrollTop;
+  });
+
   // Resizing: drag a column's left edge. Name takes whatever is left, so the edge follows the pointer.
   let resizing = $state(false);
   function startResize(e: PointerEvent, key: Column["key"]) {
@@ -167,8 +172,9 @@
     else if (e.key === "ArrowUp") (e.preventDefault(), select(selIndex < 0 ? 0 : selIndex - 1));
     else if (e.key === "Home") (e.preventDefault(), select(0));
     else if (e.key === "End") (e.preventDefault(), select(items.length - 1));
-    else if (e.key === " " && torrents.selectedId) (e.preventDefault(), toggle(torrents.selectedId));
-    else if (e.key === "Delete" && torrents.selectedId) askRemove(torrents.selectedId);
+    // Only a row the view shows: a selection the filter hides is left alone.
+    else if (e.key === " " && selIndex >= 0) (e.preventDefault(), toggle(items[selIndex].id));
+    else if (e.key === "Delete" && selIndex >= 0) askRemove(items[selIndex].id);
   }
 
   function oncontext(e: MouseEvent, id: string) {
