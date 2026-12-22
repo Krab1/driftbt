@@ -95,6 +95,8 @@ pub struct TorrentView {
     pub limit_down_kib: u32,
     pub limit_up_kib: u32,
     pub priority: Priority,
+    /// This torrent's own seeding goal; `None` = the default one applies.
+    pub goal: Option<crate::rules::Goal>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

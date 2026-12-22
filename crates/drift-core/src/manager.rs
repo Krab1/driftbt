@@ -1018,6 +1018,7 @@ impl Manager {
                 limit_down_kib: 0,
                 limit_up_kib: 0,
                 priority: meta.map(|m| m.priority).unwrap_or_default(),
+                goal: meta.and_then(|m| m.goal),
             }
         }).collect();
 
@@ -1057,6 +1058,7 @@ impl Manager {
                     limit_down_kib: meta.map_or(0, |m| m.limit_down_kib),
                     limit_up_kib: meta.map_or(0, |m| m.limit_up_kib),
                     priority: meta.map(|m| m.priority).unwrap_or_default(),
+                    goal: meta.and_then(|m| m.goal),
                     stats,
                 }
             })
@@ -1822,8 +1824,12 @@ mod tests {
         assert_eq!(v[0].stats.state, Seeding, "the goal fires once; the user's resume is respected");
         assert_eq!(v[0].note, None);
 
+                assert_eq!(v[0].goal, None, "the default goal is not the torrent's own");
+
         m.set_goal(&id(1), Some(Goal { ratio: Some(1.0), minutes: None }));
-        assert_eq!(m.tick().await.unwrap()[0].stats.state, Paused, "a new goal re-arms it");
+        let v = m.tick().await.unwrap();
+        assert_eq!(v[0].stats.state, Paused, "a new goal re-arms it");
+        assert_eq!(v[0].goal, Some(Goal { ratio: Some(1.0), minutes: None }), "and the goal dialog can show it");
     }
 
     #[tokio::test]

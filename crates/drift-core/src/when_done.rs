@@ -117,6 +117,7 @@ mod tests {
             limit_down_kib: 0,
             limit_up_kib: 0,
             priority: Default::default(),
+            goal: None,
         }
     }
 
