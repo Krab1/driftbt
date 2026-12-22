@@ -76,6 +76,14 @@ pub struct RqbitEngine {
     /// The files of the unfinished moves being put right in the background, for `list` to do the rest.
     settling: tokio::sync::Mutex<Option<tokio::task::JoinHandle<Settling>>>,
     geo: crate::geoip::GeoIp,
+    /// What was in the IP list the session loaded. The list keeps its file name when it changes, and is only read at start.
+    filter: Mutex<Option<[u8; 32]>>,
+}
+
+/// `None` without a list, or when it can't be read right now.
+fn filter_print(cfg: &RqbitConfig) -> Option<[u8; 32]> {
+    use sha2::Digest;
+    cfg.blocklist_file.as_ref().and_then(|f| std::fs::read(f).ok()).map(|b| sha2::Sha256::digest(b).into())
 }
 
 /// Everything needed to add a torrent again exactly as it was.
@@ -1408,8 +1416,11 @@ async fn build_session(cfg: &RqbitConfig, may_finish: bool) -> Result<(Arc<Sessi
 
 impl RqbitEngine {
     pub async fn new(cfg: RqbitConfig) -> Result<Self> {
+        // Taken before the session reads the file: a change in between is then loaded next time, not missed.
+        let filter = filter_print(&cfg);
         let (session, link, unfinished) = build_session(&cfg, true).await?;
         Ok(Self {
+            filter: Mutex::new(filter),
             session: RwLock::new(session),
             link: Mutex::new(link),
             cfg: Mutex::new(cfg),
@@ -1990,7 +2001,9 @@ impl TorrentEngine for RqbitEngine {
         new_cfg.upnp = n.upnp;
         new_cfg.proxy = n.proxy.filter(|p| !p.trim().is_empty());
         new_cfg.blocklist_file = n.blocklist_file;
-        if new_cfg.network_key() == old_cfg.network_key() {
+        let filter = filter_print(&new_cfg);
+        let same_list = filter.is_none() || filter == *self.filter.lock().unwrap();
+        if new_cfg.network_key() == old_cfg.network_key() && same_list {
             return Ok(());
         }
         if let Some(p) = &new_cfg.proxy {
@@ -2002,10 +2015,12 @@ impl TorrentEngine for RqbitEngine {
 
         // The old session must release its port and state files before a new one can take them over.
         self.session().stop().await;
+        *self.filter.lock().unwrap() = filter;
         let (session, link, unfinished) = match build_session(&new_cfg, no_move.is_ok()).await {
             Ok(s) => s,
             Err(e) => {
                 // Put the previous settings back so the app isn't left without an engine.
+                *self.filter.lock().unwrap() = filter_print(&old_cfg);
                 let (restored, link, unfinished) = build_session(&old_cfg, no_move.is_ok()).await?;
                 Self::apply_limits(&restored, *self.limits.lock().unwrap());
                 *self.session.write().unwrap() = restored;
@@ -3482,6 +3497,19 @@ mod tests {
         let before = Arc::as_ptr(&engine.session());
         engine.set_network(base.clone()).await.unwrap();
         assert_eq!(before, Arc::as_ptr(&engine.session()), "unchanged settings must not rebuild");
+
+        // an IP list that changed is loaded, although it is the same file; an unchanged one restarts nothing
+        let list = root.join("active.txt");
+        let filtered = NetworkConfig { blocklist_file: Some(list.clone()), ..base.clone() };
+        std::fs::write(&list, "x:9.9.9.0-9.9.9.255\n").unwrap();
+        engine.set_network(filtered.clone()).await.unwrap();
+        let before = Arc::as_ptr(&engine.session());
+        engine.set_network(filtered.clone()).await.unwrap();
+        assert_eq!(before, Arc::as_ptr(&engine.session()), "the same list again must not rebuild");
+        std::fs::write(&list, "x:8.8.8.0-8.8.8.255\n").unwrap();
+        engine.set_network(filtered).await.unwrap();
+        assert_ne!(before, Arc::as_ptr(&engine.session()), "the new ranges never reach the engine");
+        assert!(engine.list().await.unwrap().iter().any(|t| t.id == id));
 
         // a proxy turns incoming connections off (nothing may listen outside it)
         let proxied = NetworkConfig { proxy: Some("socks5://127.0.0.1:9".into()), ..base.clone() };
