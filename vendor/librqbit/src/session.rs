@@ -1332,6 +1332,7 @@ impl Session {
             .or_else(|| self.default_storage_factory.as_ref().map(|f| f.clone_box()))
             .unwrap_or_else(|| FilesystemStorageFactory::default().boxed());
 
+        let restored = opts.preferred_id.is_some();
         let id = if let Some(id) = opts.preferred_id {
             id
         } else if let Some(p) = self.persistence.as_ref() {
@@ -1371,9 +1372,9 @@ impl Session {
                     peer_connect_timeout: peer_opts.connect_timeout,
                     peer_read_write_timeout: peer_opts.read_write_timeout,
                     peer_max_request_window: peer_opts.max_request_window,
-                    allow_overwrite: opts.overwrite,
+                    allow_overwrite: opts.overwrite.into(),
                     output_folder,
-                    ratelimits: opts.ratelimits,
+                    ratelimits: RwLock::new(opts.ratelimits),
                     initial_peers: opts.initial_peers.clone().unwrap_or_default(),
                     peer_limit: opts.peer_limit.or(self.peer_limit),
                     #[cfg(feature = "disable-upload")]
@@ -1393,6 +1394,7 @@ impl Session {
                     .block_in_place(|| minfo.storage_factory.create_and_init(&minfo, &metadata))?,
                 false,
             ));
+            minfo.options.allow_overwrite.store(true, Ordering::Relaxed);
             let handle = Arc::new(ManagedTorrent {
                 locked: RwLock::new(ManagedTorrentLocked {
                     paused: opts.paused,
@@ -1411,8 +1413,18 @@ impl Session {
         if let Some(p) = self.persistence.as_ref()
             && let Err(e) = p.store(id, &managed_torrent).await
         {
-            self.db.write().torrents.remove(&id);
-            return Err(e);
+            // DRIFT PATCH: a torrent that came from the saved list is in it already, so failing to write the list again
+            // is no reason to do without the torrent. A new one is forgotten by the store too: it keeps the entry even
+            // when it could not write it, and would save a second copy once the add is tried again.
+            if restored {
+                warn!(id, "error saving a restored torrent: {e:#}");
+            } else {
+                self.db.write().torrents.remove(&id);
+                if let Err(e) = p.delete(id).await {
+                    debug!(id, "error forgetting a torrent that could not be saved: {e:#}");
+                }
+                return Err(e);
+            }
         }
 
         let _e = managed_torrent.shared.span.clone().entered();
@@ -1639,6 +1651,19 @@ impl Session {
         handle.start(peer_rx, false)?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
+    }
+
+    /// DRIFT PATCH (see vendor/README.md): checks all files again, whatever is known about finished pieces. The torrent
+    /// stays in the session and in its saved list throughout; if it can't start, it stays in error. It ends up paused if
+    /// it was paused.
+    pub fn recheck(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
+        let paused = handle.prepare_recheck()?;
+        let peer_rx = if paused {
+            None
+        } else {
+            self.make_peer_rx_managed_torrent(handle, true)
+        };
+        handle.start(peer_rx, paused)
     }
 
     pub async fn update_only_files(

@@ -1,15 +1,17 @@
 //! Adapter over `librqbit` 9.0.1. This is the ONLY file allowed to use librqbit (CLAUDE.md rule 2).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::{Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
 use librqbit::api::TorrentIdOrHash;
 use librqbit::http_api_types::PeerStatsFilter;
 use librqbit::limits::LimitsConfig;
@@ -17,9 +19,11 @@ use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, ListenerOptions, ManagedTorrent, Session,
     SessionOptions, SessionPersistenceConfig, TorrentStatsState,
 };
+use serde::{Deserialize, Serialize};
 
 use super::{EngineError, OpenFile, Result, TorrentEngine};
 use crate::errors::plain_error;
+use crate::fsmove;
 use crate::model::*;
 
 #[derive(Clone)]
@@ -62,23 +66,100 @@ pub struct RqbitEngine {
     link: Mutex<Link>,
     cfg: Mutex<RqbitConfig>,
     limits: Mutex<Limits>,
-    /// Serialises session rebuilds.
+    /// Held by whatever takes torrents out of the session for a while: a rebuild, a move, finishing a move.
+    // ponytail: one lock for all, so a network change waits for a long move to end; per-torrent state if that hurts.
     rebuild: tokio::sync::Mutex<()>,
-    /// Per-torrent speed limits in force, by info hash. librqbit only takes them when a torrent is added, so a change
-    /// re-adds the torrent; a rebuilt session forgets them (they come back when the caller sets them again).
-    torrent_limits: Mutex<HashMap<String, LimitsConfig>>,
+    /// A move is still to be finished and its torrent is not in the session: `list` tries again.
+    unfinished: AtomicBool,
     geo: crate::geoip::GeoIp,
 }
 
 /// Everything needed to add a torrent again exactly as it was.
+#[derive(Serialize, Deserialize)]
 struct Saved {
-    hash: librqbit::dht::Id20,
-    bytes: Vec<u8>,
+    hash: String,
+    /// The .torrent file, base64.
+    torrent: String,
     paused: bool,
     only_files: Option<Vec<usize>>,
+    limits: LimitsConfig,
     output: PathBuf,
     files: Vec<PathBuf>,
-    name: String,
+}
+
+/// A move under way. It is on disk (`<persistence_dir>/moves/<hash>.json`) from before the torrent leaves the session until
+/// it is back in it, so that a crash, or a torrent list that can't be saved just then, never loses the torrent.
+#[derive(Serialize, Deserialize)]
+struct Move {
+    torrent: Saved,
+    to: PathBuf,
+    files: Vec<fsmove::Item>,
+    /// Every file is whole in `to`, so that is where the torrent is now.
+    moved: bool,
+}
+
+fn move_file(persistence_dir: &Path, hash: &str) -> PathBuf {
+    persistence_dir.join("moves").join(format!("{hash}.json"))
+}
+
+/// Tries a small file operation a few times: Windows refuses it while a virus scanner looks at the file.
+fn insist(mut f: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
+    for _ in 0..3 {
+        if f().is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    f()
+}
+
+impl Move {
+    fn folder(&self) -> &Path {
+        if self.moved { &self.to } else { &self.torrent.output }
+    }
+
+    fn save(&self, file: &Path) -> std::io::Result<()> {
+        let json = serde_json::to_vec(self).map_err(std::io::Error::other)?;
+        insist(|| crate::jsonfile::write_atomic(file, &json))
+    }
+
+    fn drop_file(file: &Path) {
+        let gone = insist(|| match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        });
+        if let Err(e) = gone {
+            eprintln!("couldn't delete {}: {e}", file.display());
+        }
+    }
+
+    /// The moves that were not finished, with the files of each put on the side that counts. The flag is false if that
+    /// didn't work. One that makes no sense is left alone; the second flag says that one is locked right now.
+    fn unfinished(persistence_dir: &Path) -> (Vec<(PathBuf, Move, bool)>, bool) {
+        let mut locked = false;
+        let dir = match std::fs::read_dir(persistence_dir.join("moves")) {
+            Ok(d) => d,
+            Err(e) => return (Vec::new(), e.kind() != std::io::ErrorKind::NotFound),
+        };
+        let files = dir.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json"));
+        let moves = files
+            .filter_map(|file| {
+                let mut bytes = Vec::new();
+                if let Err(e) = insist(|| std::fs::read(&file).map(|b| bytes = b)) {
+                    locked = true;
+                    eprintln!("can't read {} now: {e}", file.display());
+                    return None;
+                }
+                let mv: Move = serde_json::from_slice(&bytes).inspect_err(|e| eprintln!("{} makes no sense: {e}", file.display())).ok()?;
+                let settled = fsmove::settle(&mv.torrent.output, &mv.to, &mv.files, mv.moved);
+                if let Err(e) = &settled {
+                    eprintln!("a move of {} is still unfinished: {e}", mv.torrent.hash);
+                }
+                Some((file, mv, settled.is_ok()))
+            })
+            .collect();
+        (moves, locked)
+    }
 }
 
 /// `file:///C:/dir/a%20b.txt`, which is how the engine takes a list from disk.
@@ -212,6 +293,12 @@ mod sparse_storage {
             self.0.checked.lock().unwrap().remove(hash);
             self.0.stores.lock().unwrap().remove(hash);
             self.0.files.lock().unwrap().remove(hash);
+        }
+
+        /// A torrent that was here before comes back: its files are its own, so there is no clash to look for (and
+        /// nothing is opened or created, so it can come back while its drive is away).
+        pub fn known(&self, hash: &Id20) {
+            self.0.checked.lock().unwrap().insert(*hash);
         }
 
         /// The user changed which files of a torrent are picked. Called before the torrent itself is told, so the files
@@ -1043,16 +1130,6 @@ mod sparse_storage {
     }
 }
 
-/// Moves a small file, across drives if need be.
-#[cfg(windows)]
-fn move_small_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    if std::fs::rename(from, to).is_ok() {
-        return Ok(());
-    }
-    std::fs::copy(from, to)?;
-    std::fs::remove_file(from)
-}
-
 /// The fingerprint Drift announces with, `-DR0130-` for 0.1.30, and the name that goes in User-Agent headers.
 fn identity() -> (librqbit::dht::Id20, String) {
     let v: Vec<u8> = env!("CARGO_PKG_VERSION").split('.').map(|p| p.parse().unwrap_or(0)).collect();
@@ -1080,8 +1157,9 @@ fn session_options(cfg: &RqbitConfig) -> SessionOptions {
         opts.listen = Some(listen);
     }
     if let Some(url) = &cfg.proxy {
-        // `socks5h`: the proxy looks up tracker names too, so this PC's DNS never sees them.
-        let url = url.replacen("socks5://", "socks5h://", 1);
+        // `socks5h`: the proxy looks up tracker names too, so this PC's DNS never sees them. (Parsing writes the scheme in
+        // lower case.)
+        let url = reqwest::Url::parse(url).map_or_else(|_| url.clone(), |u| u.to_string()).replacen("socks5://", "socks5h://", 1);
         opts.connect = Some(ConnectionOptions { proxy_url: Some(url), ..Default::default() });
     }
     if let Some(file) = &cfg.blocklist_file {
@@ -1094,7 +1172,98 @@ fn session_options(cfg: &RqbitConfig) -> SessionOptions {
     opts
 }
 
-async fn build_session(cfg: &RqbitConfig) -> Result<(Arc<Session>, Link)> {
+/// Adds a torrent. Saving the torrent list is a file swap that Windows sometimes refuses for a moment (a virus scanner
+/// looking at the new file, say). Trying again almost always works, and the user never sees the hiccup.
+async fn add_insisting(session: &Arc<Session>, tries: u32, make: impl Fn() -> (AddTorrent<'static>, AddTorrentOptions)) -> Result<Arc<ManagedTorrent>> {
+    let mut last = String::new();
+    for attempt in 0..tries {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let (source, opts) = make();
+        match session.add_torrent(source, Some(opts)).await {
+            Ok(AddTorrentResponse::Added(_, h) | AddTorrentResponse::AlreadyManaged(_, h)) => return Ok(h),
+            Ok(AddTorrentResponse::ListOnly(_)) => return Err(EngineError::Backend("unexpected list-only response".into())),
+            Err(e) => {
+                last = format!("{e:#}");
+                if !last.to_lowercase().contains("persistence") {
+                    break;
+                }
+            }
+        }
+    }
+    Err(EngineError::Backend(last))
+}
+
+fn parse_hash(hash: &str) -> Result<librqbit::dht::Id20> {
+    librqbit::dht::Id20::from_str(hash).map_err(|_| EngineError::NotFound)
+}
+
+/// Adds a torrent back with its files in `folder`; what is there is checked.
+#[cfg_attr(not(windows), allow(unused_variables))]
+async fn add_back(session: &Arc<Session>, link: &Link, s: &Saved, folder: &Path, tries: u32) -> Result<()> {
+    let bytes = base64::prelude::BASE64_STANDARD.decode(&s.torrent).map_err(backend)?;
+    #[cfg(windows)]
+    link.known(&parse_hash(&s.hash)?);
+    let make = || {
+        let opts = AddTorrentOptions {
+            paused: s.paused,
+            overwrite: true,
+            only_files: s.only_files.clone(),
+            output_folder: Some(folder.to_string_lossy().into_owned()),
+            ratelimits: s.limits,
+            ..Default::default()
+        };
+        (AddTorrent::from_bytes(bytes.clone()), opts)
+    };
+    let h = add_insisting(session, tries, make).await?;
+    if h.output_folder() != folder {
+        return Err(EngineError::Backend("the torrent was added again elsewhere meanwhile".into()));
+    }
+    Ok(())
+}
+
+/// Second half of finishing moves (the first is `Move::unfinished`): each torrent is in the session, at the folder its
+/// files are in. Says whether something is still left to do.
+#[cfg_attr(not(windows), allow(unused_variables))]
+async fn finish_moves(session: &Arc<Session>, link: &Link, (moves, mut left): (Vec<(PathBuf, Move, bool)>, bool), tries: u32) -> bool {
+    for (file, mv, settled) in moves {
+        let Ok(hash) = parse_hash(&mv.torrent.hash) else { continue };
+        let key = TorrentIdOrHash::Hash(hash);
+        if let Some(h) = session.get(key) {
+            if settled && h.output_folder() == mv.folder() {
+                Move::drop_file(&file);
+                continue;
+            }
+            // Its saved entry is from before the move. Not left running either while its files are in two places: it
+            // would download again what is only on the other side.
+            if let Err(e) = session.delete(key, false).await {
+                eprintln!("couldn't take {} out to finish its move: {e:#}", mv.torrent.hash);
+            }
+        }
+        #[cfg(windows)]
+        link.forget(&hash);
+        if !settled {
+            left = true;
+            continue;
+        }
+        match add_back(session, link, &mv.torrent, mv.folder(), tries).await {
+            Ok(()) => Move::drop_file(&file),
+            Err(e) => {
+                eprintln!("couldn't add {} back after its move: {e}", mv.torrent.hash);
+                left = true;
+            }
+        }
+    }
+    left
+}
+
+const ADD_TRIES: u32 = 4;
+
+/// The flag says that a move is still unfinished (see `RqbitEngine::unfinished`).
+async fn build_session(cfg: &RqbitConfig) -> Result<(Arc<Session>, Link, bool)> {
+    // Before the session looks at any file.
+    let moves = cfg.persistence_dir.as_deref().map(Move::unfinished).unwrap_or_default();
     #[allow(unused_mut)]
     let mut opts = session_options(cfg);
     #[cfg(windows)]
@@ -1118,19 +1287,20 @@ async fn build_session(cfg: &RqbitConfig) -> Result<(Arc<Session>, Link)> {
     {
         link.set(&session);
     }
-    Ok((session, link))
+    let unfinished = finish_moves(&session, &link, moves, ADD_TRIES).await;
+    Ok((session, link, unfinished))
 }
 
 impl RqbitEngine {
     pub async fn new(cfg: RqbitConfig) -> Result<Self> {
-        let (session, link) = build_session(&cfg).await?;
+        let (session, link, unfinished) = build_session(&cfg).await?;
         Ok(Self {
             session: RwLock::new(session),
             link: Mutex::new(link),
             cfg: Mutex::new(cfg),
             limits: Mutex::new(Limits::default()),
             rebuild: tokio::sync::Mutex::new(()),
-            torrent_limits: Mutex::new(HashMap::new()),
+            unfinished: AtomicBool::new(unfinished),
             geo: crate::geoip::GeoIp::embedded(),
         })
     }
@@ -1182,35 +1352,39 @@ impl RqbitEngine {
 
     fn saved(&self, id: &TorrentId) -> Result<Saved> {
         let h = self.handle(id)?;
-        let (bytes, files) = h.with_metadata(|m| (m.torrent_bytes.to_vec(), m.file_infos.iter().filter(|f| !f.attrs.padding).map(|f| f.relative_filename.clone()).collect::<Vec<_>>())).map_err(backend)?;
+        let (bytes, files) = h
+            .with_metadata(|m| (m.torrent_bytes.to_vec(), m.file_infos.iter().filter(|f| !f.attrs.padding).map(|f| f.relative_filename.clone()).collect::<Vec<_>>())).map_err(backend)?;
         if bytes.is_empty() {
             return Err(EngineError::Backend("The torrent's details haven't arrived yet. Try again in a moment.".into()));
         }
-        Ok(Saved { hash: h.info_hash(), bytes, paused: stats_of(&h).state == TorrentState::Paused, only_files: h.only_files(), output: h.output_folder().to_path_buf(), files, name: h.name().unwrap_or_default() })
+        Ok(Saved {
+            hash: h.info_hash().as_string(),
+            torrent: base64::prelude::BASE64_STANDARD.encode(bytes),
+            paused: stats_of(&h).state == TorrentState::Paused,
+            only_files: h.only_files(),
+            limits: h.ratelimits(),
+            output: h.output_folder().to_path_buf(),
+            files,
+        })
     }
 
-    /// Adds a torrent back, existing files being checked rather than refused. `output` overrides the save folder.
-    async fn add_saved(&self, s: Saved, output: Option<PathBuf>) -> Result<()> {
-        let opts = AddTorrentOptions {
-            paused: s.paused,
-            overwrite: true,
-            only_files: s.only_files,
-            output_folder: Some(output.unwrap_or(s.output).to_string_lossy().into_owned()),
-            ratelimits: self.torrent_limits.lock().unwrap().get(&s.hash.as_string()).copied().unwrap_or_default(),
-            ..Default::default()
-        };
-        self.session().add_torrent(AddTorrent::from_bytes(s.bytes), Some(opts)).await.map_err(backend)?;
-        Ok(())
+    fn persistence_dir(&self) -> Option<PathBuf> {
+        self.cfg.lock().unwrap().persistence_dir.clone()
     }
 
-    /// Where librqbit keeps which pieces a torrent already has, when the session is saved to disk.
-    fn resume_file(&self, hash: &librqbit::dht::Id20) -> Option<PathBuf> {
-        self.cfg.lock().unwrap().persistence_dir.as_ref().map(|d| d.join(format!("{}.bitv", hash.as_string())))
+    fn being_moved(&self, id: &TorrentId) -> bool {
+        // A note that makes no sense stays on disk for good, so the file alone doesn't mean it.
+        let busy = self.unfinished.load(Ordering::Relaxed) || self.rebuild.try_lock().is_err();
+        busy && self.persistence_dir().is_some_and(|d| move_file(&d, &id.0).exists())
+    }
+
+    fn link(&self) -> Link {
+        #[allow(clippy::clone_on_copy)] // `()` off Windows
+        self.link.lock().unwrap().clone()
     }
 
     fn handle(&self, id: &TorrentId) -> Result<Arc<ManagedTorrent>> {
-        let hash = librqbit::dht::Id20::from_str(&id.0).map_err(|_| EngineError::NotFound)?;
-        self.session().get(TorrentIdOrHash::Hash(hash)).ok_or(EngineError::NotFound)
+        self.session().get(TorrentIdOrHash::Hash(parse_hash(&id.0)?)).ok_or(EngineError::NotFound)
     }
 
     fn apply_limits(session: &Session, l: Limits) {
@@ -1329,8 +1503,6 @@ impl TorrentEngine for RqbitEngine {
                 return Ok(id_of(&h));
             }
         }
-        // Saving the torrent list is a file swap that Windows sometimes refuses for a moment (a virus scanner
-        // looking at the new file, say). Trying again almost always works, and the user never sees the hiccup.
         // Where the files go: needs the torrent's name and file count, which a list-only look gives.
         // For a magnet or an address that look has fetched the whole torrent, so add from it rather than fetching it twice.
         let mut source = req.source.clone();
@@ -1350,11 +1522,11 @@ impl TorrentEngine for RqbitEngine {
             peers.extend(seen);
         }
         let output_folder = torrent_folder(&base, &p.name, p.files.len(), req.folder_for_single);
-        let mut last = String::new();
-        for attempt in 0..4 {
-            if attempt > 0 {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-            }
+        // Out of the session only because it is being moved: a second one would write into the folders of the move.
+        if self.handle(&p.id).is_err() && self.being_moved(&p.id) {
+            return Err(EngineError::Backend("this torrent is being moved".into()));
+        }
+        let make = || {
             let opts = AddTorrentOptions {
                 paused: req.paused,
                 only_files: only_files.clone(),
@@ -1362,18 +1534,9 @@ impl TorrentEngine for RqbitEngine {
                 initial_peers: (!peers.is_empty()).then(|| peers.clone()),
                 ..Default::default()
             };
-            match self.session().add_torrent(to_add(source.clone()), Some(opts)).await {
-                Ok(AddTorrentResponse::Added(_, h) | AddTorrentResponse::AlreadyManaged(_, h)) => return Ok(id_of(&h)),
-                Ok(AddTorrentResponse::ListOnly(_)) => return Err(EngineError::Backend("unexpected list-only response".into())),
-                Err(e) => {
-                    last = format!("{e:#}");
-                    if !last.to_lowercase().contains("persistence") {
-                        break;
-                    }
-                }
-            }
-        }
-        Err(EngineError::Backend(last))
+            (to_add(source.clone()), opts)
+        };
+        add_insisting(&self.session(), ADD_TRIES, make).await.map(|h| id_of(&h))
     }
 
     async fn inspect(&self, source: AddSource) -> Result<TorrentPreview> {
@@ -1392,6 +1555,12 @@ impl TorrentEngine for RqbitEngine {
     }
 
     async fn list(&self) -> Result<Vec<TorrentStats>> {
+        if self.unfinished.load(Ordering::Relaxed) {
+            if let (Ok(_alone), Some(dir)) = (self.rebuild.try_lock(), self.persistence_dir()) {
+                let left = finish_moves(&self.session(), &self.link(), Move::unfinished(&dir), 1).await;
+                self.unfinished.store(left, Ordering::Relaxed);
+            }
+        }
         Ok(self.session().with_torrents(|it| it.map(|(_, h)| stats_of(h)).collect()))
     }
 
@@ -1458,6 +1627,10 @@ impl TorrentEngine for RqbitEngine {
         self.session().delete(TorrentIdOrHash::Hash(hash), delete_files).await.map_err(backend)?;
         #[cfg(windows)]
         self.link.lock().unwrap().forget(&hash);
+        // A move that ended but whose note could not be deleted must not bring it back at the next start.
+        if let Some(dir) = self.persistence_dir() {
+            Move::drop_file(&move_file(&dir, &hash.as_string()));
+        }
         // The hidden file that held the bytes of the files you didn't pick goes with the rest, and so does the folder if
         // that leaves it empty (it was what kept the folder from being removed).
         #[cfg(windows)]
@@ -1470,42 +1643,85 @@ impl TorrentEngine for RqbitEngine {
     }
 
     async fn recheck(&self, id: &TorrentId) -> Result<()> {
-        let saved = self.saved(id)?;
-        let session = self.session();
-        session.delete(TorrentIdOrHash::Hash(saved.hash), false).await.map_err(backend)?;
-        self.add_saved(saved, None).await
+        self.session().recheck(&self.handle(id)?).map_err(backend)
     }
 
     async fn relocate(&self, id: &TorrentId, dest: &Path) -> Result<()> {
-        let saved = self.saved(id)?;
+        let _alone = self.rebuild.lock().await;
+        let mut saved = self.saved(id)?;
+        let h = self.handle(id)?;
+        let (hash, name) = (h.info_hash(), h.name().unwrap_or_default());
         // A single file that already sits in a folder of its own stays in one at the new place.
-        let nested = saved.files.len() == 1 && saved.output.file_name().is_some_and(|f| *f == *folder_name(&saved.name));
-        let dest = torrent_folder(dest, &saved.name, saved.files.len(), nested);
-        let dest = dest.as_path();
-        if saved.output == dest {
+        let nested = saved.files.len() == 1 && saved.output.file_name().is_some_and(|f| *f == *folder_name(&name));
+        let to = torrent_folder(dest, &name, saved.files.len(), nested);
+        // Also the same folder written another way.
+        if saved.output == to || std::fs::canonicalize(&saved.output).is_ok_and(|a| std::fs::canonicalize(&to).is_ok_and(|b| a == b)) {
             return Ok(());
         }
+        let failed = |e: std::io::Error| EngineError::Backend(e.to_string());
+        // Everything that can refuse the move comes before it is written down: from then on what is in `to` is ours.
+        fsmove::check_free(&to, &saved.files).map_err(failed)?;
+        // Nothing may be written any more once the files are listed. (Refused if it isn't running, which is as good.)
         let session = self.session();
+        let _ = session.pause(&h).await;
+        let was_paused = saved.paused;
+        let carry_on = async |e: EngineError| {
+            if !was_paused {
+                let _ = session.unpause(&h).await;
+            }
+            Err(e)
+        };
+        // The hidden file with the bytes of the files you didn't pick goes along. One already there is from an old copy of
+        // this torrent.
+        #[cfg(windows)]
+        {
+            match std::fs::remove_file(sparse_storage::skipped_store(&to, &hash)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return carry_on(failed(e)).await,
+                _ => saved.files.push(sparse_storage::skipped_store(Path::new(""), &hash)),
+            }
+        }
+        let from = saved.output.clone();
+        let files = match fsmove::present(&from, &saved.files) {
+            Ok(f) => f,
+            Err(e) => return carry_on(failed(e)).await,
+        };
+        let mut mv = Move { torrent: saved, to, files, moved: false };
+        let file = self.persistence_dir().map(|d| move_file(&d, &mv.torrent.hash));
+        let write_down = |mv: &Move| file.as_ref().map_or(Ok(()), |f| mv.save(f));
+        if let Err(e) = write_down(&mv) {
+            return carry_on(failed(e)).await;
+        }
+        let link = self.link();
         // Deleting from the session (not from disk) closes the files so they can be moved.
-        session.delete(TorrentIdOrHash::Hash(saved.hash), false).await.map_err(backend)?;
+        if let Err(e) = session.delete(TorrentIdOrHash::Hash(hash), false).await {
+            file.as_deref().map(Move::drop_file);
+            return carry_on(backend(e)).await;
+        }
         // The torrent's hidden file is about to move, so the storage must not keep the old place in mind.
         #[cfg(windows)]
-        self.link.lock().unwrap().forget(&saved.hash);
-        // The hidden file with the bytes of the files you didn't pick goes first, so the old folder can be tidied up.
-        #[cfg(windows)]
-        let store = (sparse_storage::skipped_store(&saved.output, &saved.hash), sparse_storage::skipped_store(dest, &saved.hash));
-        #[cfg(windows)]
-        let had_store = store.0.exists() && std::fs::create_dir_all(dest).is_ok() && move_small_file(&store.0, &store.1).is_ok();
-        if let Err(e) = crate::fsmove::move_files(&saved.output, dest, &saved.files) {
-            // Nothing moved: carry on where it was.
-            #[cfg(windows)]
-            if had_store {
-                let _ = move_small_file(&store.1, &store.0);
+        link.forget(&hash);
+        let (to, files) = (mv.to.clone(), mv.files.clone());
+        let result = fsmove::move_files(&from, &to, &files, || {
+            mv.moved = true;
+            write_down(&mv)
+        });
+        mv.moved = result.is_ok();
+        if result.as_ref().is_err_and(|e| !e.restored) && file.is_some() {
+            // Some files are still on the other side. `list` keeps trying to bring them back, and then the torrent.
+            self.unfinished.store(true, Ordering::Relaxed);
+        } else {
+            match (add_back(&session, &link, &mv.torrent, mv.folder(), ADD_TRIES).await, &file) {
+                (Ok(()), Some(f)) => Move::drop_file(f),
+                (Ok(()), None) => {}
+                // The files are where they should be and the torrent is written down: `list` adds it as soon as it can.
+                (Err(e), Some(_)) => {
+                    eprintln!("couldn't add {} back after its move, trying again: {e}", id.0);
+                    self.unfinished.store(true, Ordering::Relaxed);
+                }
+                (Err(e), None) => return Err(e),
             }
-            let _ = self.add_saved(saved, None).await;
-            return Err(EngineError::Backend(e.to_string()));
         }
-        self.add_saved(saved, Some(dest.to_path_buf())).await
+        result.map_err(|e| failed(e.error))
     }
 
     async fn set_files(&self, id: &TorrentId, selected: Vec<usize>) -> Result<()> {
@@ -1527,28 +1743,11 @@ impl TorrentEngine for RqbitEngine {
 
     async fn set_torrent_limits(&self, id: &TorrentId, limits: Limits) -> Result<()> {
         let want = LimitsConfig { download_bps: limits.down_bps.and_then(NonZeroU32::new), upload_bps: limits.up_bps.and_then(NonZeroU32::new) };
-        // One change at a time, and never while the session is being rebuilt: the torrent would be added to a dead one.
-        let _one_at_a_time = self.rebuild.lock().await;
-        if self.torrent_limits.lock().unwrap().get(&id.0).copied().unwrap_or_default() == want {
-            return Ok(());
+        let h = self.handle(id)?;
+        if h.ratelimits() != want {
+            h.set_ratelimits(want);
         }
-        let saved = self.saved(id)?;
-        {
-            let mut map = self.torrent_limits.lock().unwrap();
-            if want == LimitsConfig::default() {
-                map.remove(&id.0);
-            } else {
-                map.insert(id.0.clone(), want);
-            }
-        }
-        // Taken when the torrent is added, so add it again: same files, same state. Deleting a torrent also deletes its
-        // resume data, and without it the whole torrent would be hashed again, so put that back before adding.
-        let resume = self.resume_file(&saved.hash).and_then(|p| std::fs::read(&p).ok().map(|bytes| (p, bytes)));
-        self.session().delete(TorrentIdOrHash::Hash(saved.hash), false).await.map_err(backend)?;
-        if let Some((path, bytes)) = resume {
-            let _ = std::fs::write(path, bytes);
-        }
-        self.add_saved(saved, None).await
+        Ok(())
     }
 
     async fn set_live_limits(&self, id: &TorrentId, limits: Limits) -> Result<()> {
@@ -1592,15 +1791,15 @@ impl TorrentEngine for RqbitEngine {
 
         // The old session must release its port and state files before a new one can take them over.
         self.session().stop().await;
-        let (session, link) = match build_session(&new_cfg).await {
+        let (session, link, unfinished) = match build_session(&new_cfg).await {
             Ok(s) => s,
             Err(e) => {
                 // Put the previous settings back so the app isn't left without an engine.
-                let (restored, link) = build_session(&old_cfg).await?;
+                let (restored, link, unfinished) = build_session(&old_cfg).await?;
                 Self::apply_limits(&restored, *self.limits.lock().unwrap());
                 *self.session.write().unwrap() = restored;
                 *self.link.lock().unwrap() = link;
-                self.torrent_limits.lock().unwrap().clear();
+                self.unfinished.store(unfinished, Ordering::Relaxed);
                 return Err(e);
             }
         };
@@ -1608,7 +1807,7 @@ impl TorrentEngine for RqbitEngine {
         *self.session.write().unwrap() = session;
         *self.link.lock().unwrap() = link;
         *self.cfg.lock().unwrap() = new_cfg;
-        self.torrent_limits.lock().unwrap().clear();
+        self.unfinished.store(unfinished, Ordering::Relaxed);
         Ok(())
     }
 
@@ -2255,7 +2454,7 @@ mod tests {
         if own.is_some() {
             engine.set_torrent_limits(&id, Limits { down_bps: own, up_bps: None }).await.unwrap();
         }
-        // The torrent was added again to take its limit, which also forgets peers; a second seeder dials in instead.
+        // It was added without knowing any peer; a second seeder dials in.
         let port = engine.network_status().await.unwrap().listen_port.expect("downloader listens");
         let dialer = Session::new_with_opts(seed_dir.clone(), seeder_opts(loopback)).await.unwrap();
         dialer
@@ -2281,7 +2480,7 @@ mod tests {
 
     /// A torrent's own limit slows that torrent, and the overall limit wins when it is the lower one: 20 MB/s for the
     /// torrent under a 128 KB/s overall limit still goes at 128 KB/s. A cap changed on a running torrent (bandwidth
-    /// priority) takes effect at once, without the restart `set_torrent_limits` needs: a torrent started at 32 KB/s
+    /// priority) takes effect at once: a torrent started at 32 KB/s
     /// (about 24 s for 768 KiB) and lifted while running is quick. One test, run one after another: these loopback
     /// downloads interfere when run in parallel.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2508,8 +2707,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Changing a torrent's limit adds it to the engine again, and that must not throw away what the engine knows about
-    /// which pieces are done (deleting a torrent deletes that record, and without it the whole torrent is hashed again).
+    /// Changing a torrent's limit must not throw away what the engine knows about which pieces are done (without that record
+    /// the whole torrent is hashed again).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn changing_a_torrent_limit_keeps_the_record_of_finished_pieces() {
         let root = scratch("limit-resume");
@@ -2564,6 +2763,133 @@ mod tests {
         assert_eq!(state_after(&engine, &id, 30).await.0, TorrentState::Seeding);
         assert_eq!(Path::new(&engine.details(&id).await.unwrap().save_path), dest);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Two complete files in `<root>/dl/album`, managed by an engine that saves its list in `<root>/state`.
+    #[cfg(windows)]
+    async fn saved_album(root: &Path) -> (RqbitConfig, RqbitEngine, TorrentId) {
+        let album = root.join("dl/album");
+        std::fs::create_dir_all(&album).unwrap();
+        std::fs::write(album.join("a.bin"), payload()).unwrap();
+        std::fs::write(album.join("b.bin"), &payload()[..1_000_000]).unwrap();
+        let torrent = create_torrent(&album, CreateTorrentOptions::default(), &BlockingSpawner::new(1)).await.unwrap().as_bytes().unwrap();
+        let cfg = RqbitConfig { persistence_dir: Some(root.join("state")), ..engine_cfg(&root.join("dl"), None) };
+        let engine = RqbitEngine::new(cfg.clone()).await.unwrap();
+        let opts = AddTorrentOptions { overwrite: true, output_folder: Some(album.to_string_lossy().into_owned()), ..Default::default() };
+        let id = id_of(&engine.session().add_torrent(AddTorrent::from_bytes(torrent), Some(opts)).await.unwrap().into_handle().unwrap());
+        assert_eq!(state_after(&engine, &id, 30).await.0, TorrentState::Seeding);
+        (cfg, engine, id)
+    }
+
+    /// The saved torrent list, held the way a virus scanner can hold it: nobody can read, write or replace it.
+    #[cfg(windows)]
+    fn hold_list(root: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(root.join("state/session.json")).unwrap()
+    }
+
+    /// The torrent is in the list, complete, in `folder`, with both files whole; and saved exactly once.
+    #[cfg(windows)]
+    async fn assert_album_in(engine: &RqbitEngine, id: &TorrentId, root: &Path, folder: &Path) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !engine.list().await.unwrap().iter().any(|t| &t.id == id && t.state == TorrentState::Seeding && t.progress_bytes == t.total_bytes) {
+            assert!(Instant::now() < deadline, "the torrent did not come back: {:?}", engine.list().await.unwrap());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(Path::new(&engine.details(id).await.unwrap().save_path), folder);
+        assert_eq!(std::fs::read(folder.join("a.bin")).unwrap(), payload());
+        assert_eq!(std::fs::read(folder.join("b.bin")).unwrap(), &payload()[..1_000_000]);
+        let list = std::fs::read_to_string(root.join("state/session.json")).unwrap();
+        assert_eq!(list.matches(&id.0).count(), 1, "saved once: {list}");
+        assert_eq!(std::fs::read_dir(root.join("state/moves")).map_or(0, |d| d.count()), 0, "nothing is left to finish");
+    }
+
+    /// Changing limits and checking again never take the torrent out of the engine, so a list that can't be saved at that
+    /// moment loses nothing.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn limits_and_recheck_keep_the_torrent_when_the_list_cannot_be_saved() {
+        let root = scratch("held-recheck");
+        let (_, engine, id) = saved_album(&root).await;
+        let before = engine.handle(&id).unwrap();
+        let held = hold_list(&root);
+        engine.set_torrent_limits(&id, Limits { down_bps: Some(1 << 20), up_bps: Some(1 << 21) }).await.unwrap();
+        assert_eq!(before.live().expect("still running").ratelimits().get_upload_bps().map(|n| n.get()), Some(1 << 21), "in force at once");
+        engine.recheck(&id).await.unwrap();
+        if let Err(e) = engine.recheck(&id).await {
+            assert!(e.to_string().contains("initializing torrent"), "one check at a time: {e}");
+        }
+        assert_eq!(engine.list().await.unwrap().len(), 1);
+        drop(held);
+        assert_album_in(&engine, &id, &root, &root.join("dl/album")).await;
+        assert!(Arc::ptr_eq(&before, &engine.handle(&id).unwrap()));
+        assert_eq!(before.live().unwrap().ratelimits().get_upload_bps().map(|n| n.get()), Some(1 << 21), "and kept over a restart of the torrent");
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The files moved, but the torrent can't be saved at its new place: it comes back by itself when it can.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_move_while_the_list_is_locked_ends_with_the_torrent_at_the_new_place() {
+        let root = scratch("held-move");
+        let (cfg, engine, id) = saved_album(&root).await;
+        let dest = root.join("done");
+        // The hidden file of the torrent goes along, over one that an old copy of the torrent left there.
+        let hidden = |folder: PathBuf| sparse_storage::skipped_store(&folder, &parse_hash(&id.0).unwrap());
+        std::fs::create_dir_all(dest.join("album")).unwrap();
+        std::fs::write(hidden(dest.join("album")), "stale").unwrap();
+        std::fs::write(hidden(root.join("dl/album")), "ours").unwrap();
+        let held = hold_list(&root);
+        engine.relocate(&id, &dest).await.unwrap();
+        assert_eq!(std::fs::read(hidden(dest.join("album"))).unwrap(), b"ours");
+        assert!(!hidden(root.join("dl/album")).exists());
+        assert!(engine.list().await.unwrap().is_empty(), "it can't be added while the list is locked");
+        drop(held);
+        assert_album_in(&engine, &id, &root, &dest.join("album")).await;
+        engine.shutdown().await;
+        drop(engine);
+        let again = RqbitEngine::new(cfg).await.unwrap();
+        assert_album_in(&again, &id, &root, &dest.join("album")).await;
+        again.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What a crash in the middle of a move leaves is put right at the next start, before anything is checked.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_move_cut_short_by_a_crash_is_finished_or_undone_at_the_next_start() {
+        for moved in [false, true] {
+            let root = scratch(if moved { "crash-after" } else { "crash-before" });
+            let (cfg, engine, id) = saved_album(&root).await;
+            let (from, to) = (root.join("dl/album"), root.join("done/album"));
+            let torrent = engine.saved(&id).unwrap();
+            let mv = Move { files: fsmove::present(&from, &torrent.files).unwrap(), torrent, to: to.clone(), moved };
+            engine.remove(&id, false).await.unwrap();
+            engine.shutdown().await;
+            drop(engine);
+            std::fs::create_dir_all(&to).unwrap();
+            // a.bin was renamed; b.bin was being copied, or was copied and its original not deleted yet.
+            std::fs::rename(from.join("a.bin"), to.join("a.bin")).unwrap();
+            std::fs::write(to.join(if moved { "b.bin" } else { "b.bin.drift-part" }), &payload()[..if moved { 1_000_000 } else { 5000 }]).unwrap();
+            mv.save(&move_file(&root.join("state"), &id.0)).unwrap();
+            std::fs::write(root.join("state/moves/broken.json"), "{").unwrap();
+
+            // The note itself is locked while Drift starts: it is not forgotten, and the torrent can't be added twice.
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(move_file(&root.join("state"), &id.0)).unwrap();
+            let next = RqbitEngine::new(cfg).await.unwrap();
+            let again = next.add(AddRequest::new(AddSource::FileBytes(base64::prelude::BASE64_STANDARD.decode(&mv.torrent.torrent).unwrap()))).await;
+            assert!(again.is_err_and(|e| e.to_string().contains("being moved")));
+            drop(held);
+            assert!(root.join("state/moves/broken.json").exists(), "a journal that makes no sense is kept, and stops nothing");
+            std::fs::remove_file(root.join("state/moves/broken.json")).unwrap();
+            assert_album_in(&next, &id, &root, if moved { &to } else { &from }).await;
+            assert!(!if moved { &from } else { &to }.join("b.bin").exists(), "one copy only");
+            assert!(!to.join("b.bin.drift-part").exists());
+            next.shutdown().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[test]
@@ -2847,6 +3173,8 @@ mod tests {
         assert!(proxied.disable_udp_trackers && proxied.disable_local_service_discovery && proxied.dht.is_none() && proxied.listen.is_none());
         assert!(!proxied.disable_trackers, "http trackers do go through the proxy");
         assert_eq!(proxied.connect.unwrap().proxy_url.as_deref(), Some("socks5h://u:p@127.0.0.1:1080"));
+        let upper = session_options(&RqbitConfig { proxy: Some("SOCKS5://127.0.0.1:1080".into()), ..Default::default() });
+        assert_eq!(upper.connect.unwrap().proxy_url.as_deref(), Some("socks5h://127.0.0.1:1080"));
     }
 
     /// Add-dialog preview and input validation, no network needed (the torrent file carries its metadata).

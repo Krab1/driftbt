@@ -98,12 +98,12 @@ pub trait TorrentEngine: Send + Sync {
     async fn details(&self, id: TorrentId) -> Result<TorrentDetails>; // files, peers, trackers
     async fn pause(&self, id: TorrentId) -> Result<()>;
     async fn resume(&self, id: TorrentId) -> Result<()>;
-    async fn relocate(&self, id: TorrentId, dest: &Path) -> Result<()>;   // move files, re-add there, check; rolls back on failure
-    async fn recheck(&self, id: TorrentId) -> Result<()>;   // hash the files on disk again, keep good pieces; stays paused if paused
+    async fn relocate(&self, id: TorrentId, dest: &Path) -> Result<()>;   // move files, re-add there, check; rolls back on failure; journalled (see Persistence)
+    async fn recheck(&self, id: TorrentId) -> Result<()>;   // hash the files on disk again, keep good pieces; stays paused if paused; never leaves the list
     async fn remove(&self, id: TorrentId, delete_files: bool) -> Result<()>;
     async fn set_files(&self, id: TorrentId, selected: Vec<FileIdx>) -> Result<()>;
     async fn set_limits(&self, l: Limits) -> Result<()>;            // down/up bytes/s, 0 = unlimited
-    async fn set_torrent_limits(&self, id: &TorrentId, l: Limits) -> Result<()>; // one torrent; the overall limit still applies, the slower wins
+    async fn set_torrent_limits(&self, id: &TorrentId, l: Limits) -> Result<()>; // one torrent, at once and without a restart; the overall limit still applies, the slower wins
     async fn set_live_limits(&self, id: &TorrentId, l: Limits) -> Result<()>;    // running torrent only, no restart; back to set_torrent_limits' cap when it restarts (bandwidth priority)
     async fn set_network(&self, n: NetworkConfig) -> Result<()>;    // port, bind iface, proxy, DHT on/off
     async fn set_ip_filter(&self, f: Arc<IpFilter>) -> Result<()>;  // swap the active filter atomically; engine rejects blocked addrs in both directions
@@ -133,6 +133,8 @@ The backend owns a single tick task (`core::ticker`) that polls the engine, runs
 
 ## Persistence & restart
 librqbit session state persists to `<data>/session`. On start: load settings → build engine → rehydrate → queue re-evaluates. Crash must not lose the torrent list.
+
+**A torrent is never lost by a move, a recheck or a limit change (D-82).** Limits and recheck never take the torrent out of the session. A move has to (its folder changes), so `rqbit.rs` writes `<data>/session/moves/<hash>.json` first: the .torrent, paused state, chosen files, limits, both folders, the files, and `moved` (false: the old folder counts; true: every file is whole in the new one). It is deleted only when the torrent is back in the session. A copy (another drive) is called `<name>.drift-part` until it is whole, and originals of copies are deleted only after `moved` is on disk; undoing compares lengths, so it never deletes somebody else's file or the only whole one. Adding a torrent that is being moved is refused. Every session start (app start, network change) first puts the files of each journal on the side that counts (`fsmove::settle`: renames and deletes only), then makes sure the torrent is in the session at that folder. If that fails while Drift runs (the list or a file is locked), `list()` tries again every tick, and until it works the torrent is not in the list. A journal that can't be read is logged and left alone. The HTTP server carries every request through even if the browser goes away.
 
 ## Performance budgets
 Cold start < 1 s (measured 303 ms) · memory incl. WebView2 <= 130 MB private (measured 119 MB; the original 80 MB target is not reachable with WebView2) · UI stays 60 fps with 1,000 torrents (measured) · UI cost per snapshot < 4 ms at 1,000 torrents (measured 1.2 ms p50). See docs/PERF.md.

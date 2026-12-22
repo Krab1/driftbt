@@ -1,57 +1,179 @@
 //! Moving a torrent's files to another folder: same-drive moves are renames, cross-drive moves copy then delete,
-//! and a failure part-way puts everything back so the torrent is never left split across two places.
+//! and a failure part-way puts everything back so the torrent is never left split across two places. Originals of copied
+//! files are only deleted after the caller has noted that the move is done, so `settle` can always tell which side counts.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Moves each `rels` entry from `from/<rel>` to `to/<rel>`. Refuses to overwrite anything.
+#[derive(Debug)]
+pub struct MoveFailed {
+    pub error: io::Error,
+    /// Everything is back in the old folder. If not, `settle(.., false)` finishes that later.
+    pub restored: bool,
+}
+
+/// A file to move, relative to the torrent's folder, and its length before the move.
+pub type Item = (PathBuf, u64);
+
+/// Those of `rels` that are in `from`. A file the torrent hasn't created yet (unselected, not downloaded) isn't there to
+/// move.
+pub fn present(from: &Path, rels: &[PathBuf]) -> io::Result<Vec<Item>> {
+    let mut found = Vec::new();
+    for r in rels {
+        match std::fs::metadata(from.join(r)) {
+            Ok(m) => found.push((r.clone(), m.len())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(found)
+}
+
+/// An error if any of `rels` is already in `to`: a move never overwrites.
+pub fn check_free(to: &Path, rels: &[PathBuf]) -> io::Result<()> {
+    rels.iter().try_for_each(|r| not_there(to, r))
+}
+
+fn not_there(to: &Path, rel: &Path) -> io::Result<()> {
+    if to.join(rel).try_exists()? {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists in the destination folder", rel.display())));
+    }
+    Ok(())
+}
+
+/// Moves each file (see `present`) from `from/<rel>` to `to/<rel>`. Refuses to overwrite anything. `commit` is called when every
+/// file is whole in `to` and before any original that had to be copied is deleted; if it fails, so does the move.
 /// On error nothing has moved (files already moved are moved back).
-pub fn move_files(from: &Path, to: &Path, rels: &[PathBuf]) -> io::Result<()> {
-    for r in rels {
-        if to.join(r).exists() {
-            return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists in the destination folder", r.display())));
+pub fn move_files(from: &Path, to: &Path, files: &[Item], commit: impl FnOnce() -> io::Result<()>) -> Result<(), MoveFailed> {
+    let mut started: Vec<Item> = Vec::new();
+    let result = files.iter().try_for_each(|(r, _)| not_there(to, r)).and_then(|()| {
+        for (r, len) in files {
+            // Asked again: a long copy leaves time for something else to appear there, and that must not be undone below.
+            not_there(to, r)?;
+            started.push((r.clone(), *len));
+            bring(&from.join(r), &to.join(r))?;
         }
+        commit()
+    });
+    if let Err(error) = result {
+        let undone = settle(from, to, &started, false);
+        if let Err(e) = &undone {
+            eprintln!("couldn't put all files back after a failed move: {e}");
+        }
+        return Err(MoveFailed { error, restored: undone.is_ok() });
     }
-    let mut done: Vec<&PathBuf> = Vec::new();
-    for r in rels {
-        // A file the torrent hasn't created yet (unselected, not downloaded) simply isn't there to move.
-        if !from.join(r).exists() {
-            continue;
-        }
-        if let Err(e) = move_one(&from.join(r), &to.join(r)) {
-            for d in done.iter().rev() {
-                let _ = move_one(&to.join(d), &from.join(d));
+    // Can't fail: at worst an original that was copied is left behind.
+    let _ = settle(from, to, files, true);
+    Ok(())
+}
+
+/// Ends a move that stopped part way, on the side that counts: `to` if it was committed (`moved`), `from` if not. Only
+/// renames and deletes, so it is quick, and doing it again does no harm. An error means a file is still on the wrong side
+/// (the others are done); a spare copy that can't be deleted is only logged.
+pub fn settle(from: &Path, to: &Path, files: &[Item], moved: bool) -> io::Result<()> {
+    let len = |p: &Path| std::fs::metadata(p).ok().map(|m| m.len());
+    let one = |(r, original): &Item| -> io::Result<()> {
+        let (src, dst) = (from.join(r), to.join(r));
+        if moved {
+            if len(&src).is_some() && len(&src) == len(&dst) {
+                delete_spare(&src);
             }
-            return Err(e);
+            return Ok(());
         }
-        done.push(r);
+        // An error is not "isn't there": that would put half a copy over the original.
+        let empty_stand_in = if src.try_exists()? {
+            if part(&dst).exists() {
+                delete_spare(&part(&dst));
+            }
+            if len(&dst).is_none() {
+                return Ok(());
+            }
+            if len(&src) == len(&dst) {
+                delete_spare(&dst);
+                return Ok(());
+            }
+            if len(&dst) != Some(*original) {
+                // Not ours: a copy only gets its real name when it is whole. Somebody put it there since.
+                return Ok(());
+            }
+            // The whole file is in `to`, and something else has taken its old place.
+            if len(&src) != Some(0) {
+                return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("another file is at {}", src.display())));
+            }
+            true
+        } else {
+            false
+        };
+        if empty_stand_in || dst.try_exists()? {
+            if let Some(p) = src.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::fs::rename(&dst, &src)?;
+        }
+        Ok(())
+    };
+    let mut result = Ok(());
+    for f in files {
+        result = result.and(one(f));
     }
-    for r in rels {
+    let left = if moved { from } else { to };
+    for (r, _) in files {
         // Tidy up folders the move emptied, never the folder the torrent was saved in.
-        let mut dir = from.join(r);
-        while dir.pop() && dir != from && dir.starts_with(from) {
+        let mut dir = left.join(r);
+        while dir.pop() && dir != left && dir.starts_with(left) {
             if std::fs::remove_dir(&dir).is_err() {
                 break;
             }
         }
     }
-    Ok(())
+    result
 }
 
-fn move_one(src: &Path, dst: &Path) -> io::Result<()> {
+/// The name a copy has until it is whole, so that half a copy is never taken for a file, nor somebody's file for a copy.
+fn part(dst: &Path) -> PathBuf {
+    let mut name = dst.as_os_str().to_owned();
+    name.push(".drift-part");
+    name.into()
+}
+
+/// A virus scanner often has a file that was just written, for a moment.
+fn delete_spare(p: &Path) {
+    for wait in [100, 300, 0] {
+        match std::fs::remove_file(p) {
+            Err(e) if wait == 0 => eprintln!("couldn't delete the spare copy {}: {e}", p.display()),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(wait)),
+            Ok(()) => return,
+        }
+    }
+}
+
+/// Puts `src` at `dst`: a rename, or a copy that leaves the original where it is.
+fn bring(src: &Path, dst: &Path) -> io::Result<()> {
     if let Some(p) = dst.parent() {
         std::fs::create_dir_all(p)?;
     }
     if std::fs::rename(src, dst).is_ok() {
         return Ok(());
     }
-    // Different drive (or a rename the OS refused): copy, then remove the original only if the copy is whole.
-    let copied = copy_file(src, dst)?;
-    if copied != std::fs::metadata(src)?.len() {
-        let _ = std::fs::remove_file(dst);
+    // Different drive (or a rename the OS refused).
+    let part = part(dst);
+    if part.exists() {
+        std::fs::remove_file(&part)?;
+    }
+    if copy_file(src, &part)? != std::fs::metadata(src)?.len() {
         return Err(io::Error::other("the copy came out a different size"));
     }
-    std::fs::remove_file(src)
+    for wait in [100, 300, 0] {
+        match dst.try_exists()? {
+            true => return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists", dst.display()))),
+            false => match std::fs::rename(&part, dst) {
+                Err(e) if wait == 0 => return Err(e),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(wait)),
+                Ok(()) => break,
+            },
+        }
+    }
+    Ok(())
 }
 
 /// A plain copy, except that a sparse file stays sparse. The engine only writes the parts of a skipped file that share a
@@ -194,7 +316,7 @@ mod tests {
         put(&from.join("album/cd1/a.bin"), "a");
         put(&from.join("album/b.bin"), "b");
         let rels = [PathBuf::from("album/cd1/a.bin"), PathBuf::from("album/b.bin"), PathBuf::from("album/never-downloaded.bin")];
-        move_files(&from, &to, &rels).unwrap();
+        move_files(&from, &to, &present(&from, &rels).unwrap(), || Ok(())).unwrap();
         assert_eq!(std::fs::read_to_string(to.join("album/cd1/a.bin")).unwrap(), "a");
         assert_eq!(std::fs::read_to_string(to.join("album/b.bin")).unwrap(), "b");
         assert!(!from.join("album").exists(), "emptied folders are removed");
@@ -209,8 +331,8 @@ mod tests {
         put(&from.join("a.bin"), "new");
         put(&from.join("b.bin"), "new");
         put(&to.join("b.bin"), "mine");
-        let e = move_files(&from, &to, &[PathBuf::from("a.bin"), PathBuf::from("b.bin")]).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        let e = move_files(&from, &to, &[("a.bin".into(), 3), ("b.bin".into(), 3)], || Ok(())).unwrap_err();
+        assert_eq!(e.error.kind(), io::ErrorKind::AlreadyExists);
         assert!(from.join("a.bin").exists() && !to.join("a.bin").exists());
         assert_eq!(std::fs::read_to_string(to.join("b.bin")).unwrap(), "mine");
         std::fs::remove_dir_all(root).ok();
@@ -225,10 +347,56 @@ mod tests {
         // A file named "sub" in the destination makes the second move fail after the first has succeeded.
         put(&to.join("sub"), "i am a file, not a folder");
         let rels = [PathBuf::from("a.bin"), PathBuf::from("sub/b.bin")];
-        assert!(move_files(&from, &to, &rels).is_err());
+        assert!(move_files(&from, &to, &present(&from, &rels).unwrap(), || Ok(())).unwrap_err().restored);
         assert_eq!(std::fs::read_to_string(from.join("a.bin")).unwrap(), "a", "the first file is back");
         assert!(!to.join("a.bin").exists());
         std::fs::remove_dir_all(root).ok();
+    }
+
+    /// Undoing never deletes the only whole copy, nor a file that somebody else put in the new folder.
+    #[test]
+    fn undoing_a_move_only_deletes_what_the_move_made() {
+        let root = scratch("whose");
+        let (from, to) = (root.join("from"), root.join("to"));
+        let files: Vec<Item> = ["emptied", "replaced", "foreign", "half", "copied"].iter().map(|n| (PathBuf::from(n), 5)).collect();
+        for (name, old, new) in [("emptied", "", "whole"), ("replaced", "new", "whole"), ("foreign", "whole", "somebody's"), ("half", "whole", ""), ("copied", "whole", "whole")] {
+            put(&from.join(name), old);
+            put(&if name == "half" { part(&to.join(name)) } else { to.join(name) }, new);
+        }
+        assert!(settle(&from, &to, &files, false).is_err(), "one can't be put back over another file");
+        let read = |p: PathBuf| std::fs::read_to_string(p).ok();
+        for (name, old, new) in [("emptied", "whole", None), ("replaced", "new", Some("whole")), ("foreign", "whole", Some("somebody's")), ("half", "whole", None), ("copied", "whole", None)] {
+            assert_eq!((read(from.join(name)).as_deref(), read(to.join(name)).as_deref()), (Some(old), new), "{name}");
+        }
+        assert!(!part(&to.join("half")).exists());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// `b.bin` can't be renamed (as when moving to another drive), so it is copied: the original stays until the commit, and
+    /// goes only if that worked.
+    #[cfg(windows)]
+    #[test]
+    fn originals_stay_until_the_commit_and_a_failed_commit_restores_everything() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for ok in [false, true] {
+            let root = scratch(if ok { "commit-ok" } else { "commit-fails" });
+            let (from, to) = (root.join("from"), root.join("to"));
+            put(&from.join("a.bin"), "a");
+            put(&from.join("sub/b.bin"), "b");
+            const FILE_SHARE_READ: u32 = 1;
+            let held = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(from.join("sub/b.bin")).unwrap();
+            let r = move_files(&from, &to, &[("a.bin".into(), 1), ("sub/b.bin".into(), 1)], || {
+                assert!(from.join("sub/b.bin").exists() && to.join("sub/b.bin").exists() && to.join("a.bin").exists());
+                drop(held);
+                if ok { Ok(()) } else { Err(io::Error::other("no")) }
+            });
+            let (here, gone) = if ok { (&to, &from) } else { (&from, &to) };
+            assert_eq!(r.is_ok(), ok);
+            assert!(r.is_ok() || r.unwrap_err().restored);
+            assert_eq!(std::fs::read_to_string(here.join("a.bin")).unwrap() + &std::fs::read_to_string(here.join("sub/b.bin")).unwrap(), "ab");
+            assert!(!gone.join("a.bin").exists() && !gone.join("sub").exists());
+            std::fs::remove_dir_all(root).ok();
+        }
     }
 
     /// A mostly-empty (sparse) file keeps its length and its data when it moves, and does not grow on disk.

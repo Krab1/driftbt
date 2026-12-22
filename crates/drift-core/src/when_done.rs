@@ -28,7 +28,7 @@ pub struct Watcher {
 }
 
 /// "Done" must hold this many rounds in a row (3–15 s): a torrent briefly missing from the list while it is added
-/// again (a speed limit change, a recheck) or a short engine error must not end the session.
+/// again (a move) or a short engine error must not end the session.
 const QUIET_ROUNDS: u8 = 3;
 
 /// Still to download: running, waiting for a slot, fetching its details or being checked, and not complete. A torrent

@@ -34,7 +34,7 @@
     <RateField label={t("↑ Upload")} value={up} live onset={(k) => (up = k)} />
   </div>
   <small>
-    {t("The overall limit{where} still applies: this torrent never goes faster than it. Saving restarts the torrent briefly.", { where: overall ? t(" (set in the status bar)") : "" })}
+    {t("The overall limit{where} still applies: this torrent never goes faster than it.", { where: overall ? t(" (set in the status bar)") : "" })}
   </small>
   {#snippet footer()}
     <button class="btn" onclick={() => (ui.limitTarget = null)}>{t("Cancel")}</button>

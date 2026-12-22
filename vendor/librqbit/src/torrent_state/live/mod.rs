@@ -218,7 +218,7 @@ pub struct TorrentStateLive {
 
 impl TorrentStateLive {
     /// DRIFT PATCH (see vendor/README.md): this torrent's own rate limiter. Upstream fixes it when the torrent is
-    /// added; exposing it lets a running torrent's limit be changed without restarting it.
+    /// added; exposing it lets a running torrent's cap be changed for as long as it runs.
     pub fn ratelimits(&self) -> &Limits {
         &self.ratelimits
     }
@@ -269,7 +269,7 @@ impl TorrentStateLive {
             tokio::sync::mpsc::UnboundedSender<WriterRequest>,
             ChunkInfo,
         )>();
-        let ratelimits = Limits::new(paused.shared.options.ratelimits);
+        let ratelimits = Limits::new(*paused.shared.options.ratelimits.read());
 
         let state = Arc::new(TorrentStateLive {
             shared: paused.shared.clone(),

@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Weak;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -113,9 +113,12 @@ pub(crate) struct ManagedTorrentOptions {
     pub peer_connect_timeout: Option<Duration>,
     pub peer_read_write_timeout: Option<Duration>,
     pub peer_max_request_window: Option<usize>,
-    pub allow_overwrite: bool,
+    // DRIFT PATCH: set once the torrent is added. From then on the files are its own, so starting it again (a recheck,
+    // a resume after an error) must not be refused because they exist.
+    pub allow_overwrite: AtomicBool,
     pub output_folder: PathBuf,
-    pub ratelimits: LimitsConfig,
+    // DRIFT PATCH: can be changed, see ManagedTorrent::set_ratelimits.
+    pub ratelimits: RwLock<LimitsConfig>,
     pub initial_peers: Vec<SocketAddr>,
     pub peer_limit: Option<usize>,
     #[cfg(feature = "disable-upload")]
@@ -235,6 +238,22 @@ impl ManagedTorrent {
     /// The resolved on-disk folder this torrent's files are written under.
     pub fn output_folder(&self) -> &Path {
         &self.shared.options.output_folder
+    }
+
+    /// DRIFT PATCH (see vendor/README.md): this torrent's own limits, used every time it starts.
+    pub fn ratelimits(&self) -> LimitsConfig {
+        *self.shared.options.ratelimits.read()
+    }
+
+    /// DRIFT PATCH: changes them, at once if the torrent is running. Nothing is restarted.
+    pub fn set_ratelimits(&self, limits: LimitsConfig) {
+        // Held throughout, so a torrent that starts right now can't miss the change.
+        let g = self.locked.read();
+        *self.shared.options.ratelimits.write() = limits;
+        if let ManagedTorrentState::Live(live) = &g.state {
+            live.ratelimits().set_download_bps(limits.download_bps);
+            live.ratelimits().set_upload_bps(limits.upload_bps);
+        }
     }
 
     pub fn with_metadata<R>(
@@ -383,7 +402,10 @@ impl ManagedTorrent {
                             match check_result {
                                 Ok(paused) => {
                                     let mut g = t.locked.write();
-                                    if let ManagedTorrentState::Initializing(_) = &g.state {
+                                    // DRIFT PATCH: and to this check, not one that a recheck started since.
+                                    if let ManagedTorrentState::Initializing(now) = &g.state
+                                        && Arc::ptr_eq(now, &init)
+                                    {
                                     } else {
                                         debug!(
                                             "no need to start torrent anymore, as it switched state from initializing"
@@ -469,6 +491,25 @@ impl ManagedTorrent {
             Some(g),
             cancellation_token,
         )
+    }
+
+    /// DRIFT PATCH: puts the torrent in the state from which `start` checks all its files again, and says whether it
+    /// was paused.
+    pub(crate) fn prepare_recheck(&self) -> anyhow::Result<bool> {
+        let mut g = self.locked.write();
+        match &g.state {
+            // Paused part way and at rest. Taking its turn keeps anyone else from starting it.
+            ManagedTorrentState::Initializing(init) if g.paused && init.try_start_check() => {}
+            // A check that is under way must not finish into the new one.
+            ManagedTorrentState::Initializing(_) => bail!("can't recheck initializing torrent"),
+            ManagedTorrentState::None => bail!("bug: torrent is in empty state"),
+            // What it gives back (open files, the record of finished pieces) is dropped: the check makes new ones.
+            ManagedTorrentState::Live(live) => drop(live.pause()),
+            ManagedTorrentState::Paused(_) | ManagedTorrentState::Error(_) => {}
+        }
+        g.state = ManagedTorrentState::Error(anyhow::anyhow!("the files are about to be checked again"));
+        self.state_change_notify.notify_waiters();
+        Ok(g.paused)
     }
 
     pub fn is_paused(&self) -> bool {

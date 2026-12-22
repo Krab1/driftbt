@@ -99,6 +99,12 @@ async fn require_token(State(s): State<S>, req: Request, next: Next) -> Response
     }
 }
 
+/// Runs the request to its end even when the browser goes away meanwhile (a closed tab, a reload): dropping a move half
+/// way would leave its torrent out of the list until the next start.
+async fn to_the_end(req: Request, next: Next) -> Response {
+    tokio::spawn(next.run(req)).await.unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
 pub fn router(shared: S) -> Router {
     let api = Router::new()
         .route("/torrents", get(list).post(add))
@@ -140,7 +146,8 @@ pub fn router(shared: S) -> Router {
         .layer(middleware::from_fn_with_state(shared.clone(), require_token))
         // Torrent files arrive as JSON number arrays, so allow generous bodies.
         .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
-        .route("/health", get(health));
+        .route("/health", get(health))
+        .layer(middleware::from_fn(to_the_end));
 
     let mut app = Router::new().nest("/api", api);
     if let Some(dir) = &shared.ui_dir {
@@ -481,6 +488,21 @@ mod tests {
     fn token_comparison_is_exact() {
         assert!(same_token("abc", "abc"));
         assert!(!same_token("abc", "abd") && !same_token("abc", "ab") && !same_token("", "abc") && !same_token("abcd", "abc"));
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_caller_goes_away_is_still_carried_out() {
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = done.clone();
+        let slow = move || async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        };
+        let app: Router = Router::new().route("/", get(slow)).layer(middleware::from_fn(to_the_end));
+        let gone = tokio::time::timeout(std::time::Duration::from_millis(10), call(&app, "GET", "/", None, None)).await;
+        assert!(gone.is_err(), "dropped before the answer");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(done.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[tokio::test]

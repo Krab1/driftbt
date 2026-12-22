@@ -79,6 +79,8 @@ struct State {
     adding: HashMap<TorrentId, Adding>,
     /// Torrents whose data was compared with the last run (once, after the engine's own check of the files).
     audited: HashSet<TorrentId>,
+    /// Torrents whose own speed limit the engine refused, so that is logged once and not every tick.
+    limit_failed: HashSet<TorrentId>,
     /// Caps the bandwidth planner gave each running torrent last round (bytes/s), download and upload.
     shares: (HashMap<TorrentId, bandwidth::Share>, HashMap<TorrentId, bandwidth::Share>),
 }
@@ -237,7 +239,7 @@ impl Manager {
 
     pub fn with_clock(engine: Arc<dyn TorrentEngine>, store: Arc<dyn MetaStore>, settings: SharedSettings, clock: Clock) -> Self {
         let lib = store.load();
-        let state = State { lib, applied_limits: None, queued: HashSet::new(), last_tick: None, last_save: Instant::now(), dirty: false, was_incomplete: HashSet::new(), pending_moves: Vec::new(), move_notes: Default::default(), finished: Vec::new(), adding: HashMap::new(), audited: HashSet::new(), shares: Default::default() };
+        let state = State { lib, applied_limits: None, queued: HashSet::new(), last_tick: None, last_save: Instant::now(), dirty: false, was_incomplete: HashSet::new(), pending_moves: Vec::new(), move_notes: Default::default(), finished: Vec::new(), adding: HashMap::new(), audited: HashSet::new(), limit_failed: HashSet::new(), shares: Default::default() };
         Self { engine, store, settings, clock, guard: Mutex::new(Guard::default()), state: Mutex::new(state) }
     }
 
@@ -710,7 +712,7 @@ impl Manager {
     }
 
     /// Verifies the downloaded data again (see `TorrentEngine::recheck`). Refused while the VPN guard holds
-    /// traffic, because a recheck re-adds the torrent and would otherwise reconnect it.
+    /// traffic, because a torrent that was running starts again after the check.
     pub async fn recheck(&self, id: &TorrentId) -> Result<()> {
         if self.guard_tripped() {
             return Err(EngineError::Blocked);
@@ -829,8 +831,8 @@ impl Manager {
         });
     }
 
-    /// This torrent's own speed limits in KiB/s (0 = none), on top of the overall ones. The engine restarts the
-    /// torrent briefly to take them; `tick` sets them again after anything that makes the engine forget (a restart).
+    /// This torrent's own speed limits in KiB/s (0 = none), on top of the overall ones. In force at
+    /// once; `tick` sets them again after anything that makes the engine forget (a restart).
     pub async fn set_torrent_limits(&self, id: &TorrentId, down_kib: u32, up_kib: u32) -> Result<()> {
         let (down, up) = (down_kib.min(MAX_LIMIT_KIB), up_kib.min(MAX_LIMIT_KIB));
         // The stored value goes first, so a tick running meanwhile asks the engine for the new limits, not the old.
@@ -1105,13 +1107,19 @@ impl Manager {
         let limited: Vec<(TorrentId, Limits)> = {
             let st = self.state.lock().unwrap();
             list.iter()
-                // A torrent still fetching its details, or in error, can't be restarted with a limit yet.
-                .filter(|t| t.total_bytes > 0 && t.state != TorrentState::Error)
                 .filter_map(|t| st.lib.get(&t.id).filter(|m| m.limit_down_kib > 0 || m.limit_up_kib > 0).map(|m| (t.id.clone(), kib_limits(m.limit_down_kib, m.limit_up_kib))))
                 .collect()
         };
         for (id, limits) in limited {
-            let _ = self.engine.set_torrent_limits(&id, limits).await;
+            match self.engine.set_torrent_limits(&id, limits).await {
+                Ok(()) => drop(self.state.lock().unwrap().limit_failed.remove(&id)),
+                // Tried again every tick, said once.
+                Err(e) => {
+                    if self.state.lock().unwrap().limit_failed.insert(id.clone()) {
+                        eprintln!("couldn't set the speed limit of {}: {e}", id.0);
+                    }
+                }
+            }
         }
         self.share_bandwidth(&list).await;
 

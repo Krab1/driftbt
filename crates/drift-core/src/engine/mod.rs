@@ -55,17 +55,19 @@ pub trait TorrentEngine: Send + Sync {
     async fn resume(&self, id: &TorrentId) -> Result<()>;
     async fn remove(&self, id: &TorrentId, delete_files: bool) -> Result<()>;
     /// Hashes the files on disk again and keeps what is correct; the torrent shows as checking meanwhile and then
-    /// carries on downloading whatever is missing or damaged. Keeps the torrent paused if it was paused.
+    /// carries on downloading whatever is missing or damaged. Keeps the torrent paused if it was paused. The torrent is
+    /// never out of the list; `Backend` while a check is already running.
     async fn recheck(&self, id: &TorrentId) -> Result<()>;
     /// Moves the torrent's files into `dest` (a folder; the torrent keeps its own name and layout inside it) and
     /// carries on from there. The torrent is checked again at the new place. Nothing is overwritten; on failure the
-    /// files are put back where they were.
+    /// files are put back where they were. The torrent is out of `list` meanwhile, and after an `Ok` it can take a moment
+    /// longer to be back; a crash part way is put right at the next start.
     async fn relocate(&self, id: &TorrentId, dest: &std::path::Path) -> Result<()>;
     /// Replace the set of files to download.
     async fn set_files(&self, id: &TorrentId, selected: Vec<usize>) -> Result<()>;
     async fn set_limits(&self, limits: Limits) -> Result<()>;
     /// Limits for this torrent alone, on top of the overall ones: the slower of the two always wins. Setting the
-    /// same values again does nothing; a change restarts the torrent briefly, and the engine forgets them if it
+    /// same values again does nothing; a change is in force at once, without a restart. The engine forgets them if it
     /// rebuilds its session (callers set them again).
     async fn set_torrent_limits(&self, id: &TorrentId, limits: Limits) -> Result<()>;
     /// Changes a running torrent's own cap at once, without restarting it (bandwidth priority). Lasts until the
