@@ -525,6 +525,7 @@
   "Can't update while torrent initializing, try again later.": "Aktualisieren nicht möglich, solange der Torrent initialisiert wird; versuche es später.",
   "The torrent engine hit a problem. Try again.": "In der Torrent-Engine ist ein Problem aufgetreten. Versuche es erneut.",
   "Drift is still moving this torrent. Try again when that is done.": "Drift verschiebt diesen Torrent noch. Versuche es danach erneut.",
+  "Drift keeps its own data in that folder. Choose another one.": "Drift speichert in diesem Ordner seine eigenen Daten. Wähle einen anderen.",
   "With a proxy set, this magnet has no tracker Drift can use.": "Mit gesetztem Proxy hat dieser Magnet-Link keinen Tracker, den Drift nutzen kann.",
   "Drift can't use this torrent: its file list is damaged or in a format that isn't supported.": "Drift kann diesen Torrent nicht verwenden: Seine Dateiliste ist beschädigt oder hat ein Format, das nicht unterstützt wird.",
   "Nobody has sent this torrent's details yet. Still looking…": "Noch hat niemand die Details dieses Torrents gesendet. Suche läuft weiter…",

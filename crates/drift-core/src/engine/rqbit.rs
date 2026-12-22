@@ -102,6 +102,27 @@ fn move_file(persistence_dir: &Path, hash: &str) -> PathBuf {
     persistence_dir.join("moves").join(format!("{hash}.json"))
 }
 
+/// Only folder and file names: no `..`, no root, no drive. (`folder.join("D:x")` leaves the folder on Windows, and `a:b` is a
+/// hidden stream there.)
+fn plain_relative(p: &Path) -> bool {
+    p.components().all(|c| matches!(c, std::path::Component::Normal(s) if !cfg!(windows) || !s.to_string_lossy().contains(':')))
+}
+
+/// Whether any of `files` in `folder` would be in `own`. That is where the torrent list and the notes on moves are, which the
+/// next start trusts.
+// ponytail: compares real paths, so a network share of this same disk gets past it; compare volume and file ids if it matters.
+fn saves_inside(folder: &Path, files: &[&Path], own: &Path) -> bool {
+    let Ok(own) = std::fs::canonicalize(own) else { return false };
+    let folders: HashSet<PathBuf> = files.iter().filter_map(|f| folder.join(f).parent().map(Path::to_path_buf)).chain([folder.to_path_buf()]).collect();
+    folders.iter().any(|f| {
+        // What doesn't exist yet can't be `own` or lead into it, so the nearest folder that does exist tells.
+        let Ok(f) = std::path::absolute(f) else { return false };
+        let real = f.ancestors().find_map(|a| Some((std::fs::canonicalize(a).ok()?, f.strip_prefix(a).ok()?)));
+        // Except with a `..` after it, which only Windows has resolved by now.
+        real.is_some_and(|(r, rest)| r.starts_with(&own) || rest.components().any(|c| c == std::path::Component::ParentDir))
+    })
+}
+
 /// Tries a small file operation a few times: Windows refuses it while a virus scanner looks at the file.
 fn insist(mut f: impl FnMut() -> std::io::Result<()>) -> std::io::Result<()> {
     for _ in 0..3 {
@@ -121,6 +142,31 @@ impl Move {
     fn save(&self, file: &Path) -> std::io::Result<()> {
         let json = serde_json::to_vec(self).map_err(std::io::Error::other)?;
         insist(|| crate::jsonfile::write_atomic(file, &json))
+    }
+
+    /// The note is a plain file that anything can write, and it gets files renamed and deleted: it has to be about the
+    /// torrent it is named after, and about nothing but that torrent's files.
+    fn check(&self, file: &Path, persistence_dir: &Path) -> std::result::Result<(), String> {
+        let bytes = base64::prelude::BASE64_STANDARD.decode(&self.torrent.torrent).map_err(|e| e.to_string())?;
+        let meta = librqbit::torrent_from_bytes(&bytes).map_err(|e| e.to_string())?;
+        let hash = meta.info_hash.as_string();
+        if self.torrent.hash != hash || file.file_stem().is_none_or(|n| *n != *hash) {
+            return Err("it is for another torrent".into());
+        }
+        let info = meta.info.data.validate().map_err(|e| e.to_string())?;
+        #[allow(unused_mut)]
+        let mut own: HashSet<PathBuf> = info.iter_file_details().map(|f| f.filename.to_pathbuf()).collect();
+        #[cfg(windows)]
+        own.insert(sparse_storage::skipped_store(Path::new(""), &meta.info_hash));
+        if let Some((f, _)) = self.files.iter().find(|(f, _)| !plain_relative(f) || !own.contains(f)) {
+            return Err(format!("{} is not a file of the torrent", f.display()));
+        }
+        let files: Vec<&Path> = self.files.iter().map(|(f, _)| f.as_path()).collect();
+        // Not asked of the old folder: a torrent that an older Drift saved in there may be moved out.
+        if saves_inside(&self.to, &files, persistence_dir) {
+            return Err(super::OWN_FOLDER.into());
+        }
+        Ok(())
     }
 
     fn drop_file(file: &Path) {
@@ -151,6 +197,10 @@ impl Move {
                     return None;
                 }
                 let mv: Move = serde_json::from_slice(&bytes).inspect_err(|e| eprintln!("{} makes no sense: {e}", file.display())).ok()?;
+                if let Err(why) = mv.check(&file, persistence_dir) {
+                    eprintln!("{} is not a move of Drift's, leaving it alone: {why}", file.display());
+                    return None;
+                }
                 let settled = fsmove::settle(&mv.torrent.output, &mv.to, &mv.files, mv.moved);
                 if let Err(e) = &settled {
                     eprintln!("a move of {} is still unfinished: {e}", mv.torrent.hash);
@@ -318,11 +368,10 @@ mod sparse_storage {
         type Storage = Box<dyn TorrentStorage>;
 
         fn create(&self, shared: &ManagedTorrentShared, metadata: &TorrentMetadata) -> anyhow::Result<Box<dyn TorrentStorage>> {
-            // The one gate every torrent passes (added, magnet, restored) before anything touches the disk. librqbit
-            // accepts a `:`, and on Windows `folder.join("D:x")` leaves the folder (`a:b` writes a hidden stream).
+            // The one gate every torrent passes (added, magnet, restored) before anything touches the disk: librqbit
+            // accepts a `:`.
             for f in &metadata.file_infos {
-                let safe = f.relative_filename.components().all(|c| matches!(c, std::path::Component::Normal(s) if !s.to_string_lossy().contains(':')));
-                anyhow::ensure!(safe, "unsafe file path in torrent: {:?}", f.relative_filename);
+                anyhow::ensure!(super::plain_relative(&f.relative_filename), "unsafe file path in torrent: {:?}", f.relative_filename);
             }
             let files = Arc::new(Files {
                 hash: shared.info_hash,
@@ -1309,12 +1358,20 @@ impl RqbitEngine {
     async fn look(&self, source: AddSource, limit: Duration) -> Result<(TorrentPreview, Vec<u8>, Vec<SocketAddr>)> {
         validate(&source)?;
         let opts = AddTorrentOptions { list_only: true, ..Default::default() };
-        let session = self.session();
+        let mut session = self.session();
+        if session.cancellation_token().is_cancelled() {
+            // A network change is putting a new session in its place: ask that one.
+            drop(self.rebuild.lock().await);
+            session = self.session();
+        }
         let fut = session.add_torrent(to_add(source), Some(opts));
-        let resp = tokio::time::timeout(limit, fut)
-            .await
-            .map_err(|_| EngineError::Timeout)?
-            .map_err(backend)?;
+        // A lookup runs outside the torrents that `stop` stops: without this it would go on for as long as its limit, over
+        // the old connection settings. The lookup is polled first: a .torrent file needs no network and is ready at once.
+        let resp = tokio::select! {
+            biased;
+            r = tokio::time::timeout(limit, fut) => r.map_err(|_| EngineError::Timeout)?.map_err(backend)?,
+            _ = session.cancellation_token().cancelled() => return Err(EngineError::Timeout),
+        };
         let AddTorrentResponse::ListOnly(l) = resp else {
             return Err(EngineError::Backend("unexpected response to a list-only add".into()));
         };
@@ -1370,6 +1427,14 @@ impl RqbitEngine {
 
     fn persistence_dir(&self) -> Option<PathBuf> {
         self.cfg.lock().unwrap().persistence_dir.clone()
+    }
+
+    /// An error if any of `files` in `folder` would land in Drift's own session folder (see `saves_inside`).
+    fn not_our_own<'a>(&self, folder: &Path, files: impl Iterator<Item = &'a Path>) -> Result<()> {
+        match self.persistence_dir() {
+            Some(own) if saves_inside(folder, &files.collect::<Vec<_>>(), &own) => Err(EngineError::Backend(super::OWN_FOLDER.into())),
+            _ => Ok(()),
+        }
     }
 
     fn being_moved(&self, id: &TorrentId) -> bool {
@@ -1516,12 +1581,22 @@ impl TorrentEngine for RqbitEngine {
         let base = req.output_dir.clone().unwrap_or_else(|| self.cfg.lock().unwrap().output_dir.clone());
         // A magnet nobody answers yet ends in `Timeout`, and the manager asks again: librqbit's own wait has no end
         // and never goes back to a peer that failed once.
-        let (p, bytes, seen) = self.look(req.source.clone(), req.patience).await?;
+        let asked = self.session();
+        let looked = match self.look(req.source.clone(), req.patience).await {
+            // The manager asks for an address only once, so one cut off by a network change is fetched again here (`look`
+            // waits for the new session).
+            Err(EngineError::Timeout) if matches!(source, AddSource::Url(_)) && asked.cancellation_token().is_cancelled() => {
+                self.look(req.source.clone(), req.patience).await
+            }
+            r => r,
+        };
+        let (p, bytes, seen) = looked?;
         if !matches!(source, AddSource::FileBytes(_)) {
             source = AddSource::FileBytes(bytes);
             peers.extend(seen);
         }
         let output_folder = torrent_folder(&base, &p.name, p.files.len(), req.folder_for_single);
+        self.not_our_own(&output_folder, p.files.iter().map(|f| Path::new(&f.path)))?;
         // Out of the session only because it is being moved: a second one would write into the folders of the move.
         if self.handle(&p.id).is_err() && self.being_moved(&p.id) {
             return Err(EngineError::Backend("this torrent is being moved".into()));
@@ -1658,6 +1733,7 @@ impl TorrentEngine for RqbitEngine {
         if saved.output == to || std::fs::canonicalize(&saved.output).is_ok_and(|a| std::fs::canonicalize(&to).is_ok_and(|b| a == b)) {
             return Ok(());
         }
+        self.not_our_own(&to, saved.files.iter().map(PathBuf::as_path))?;
         let failed = |e: std::io::Error| EngineError::Backend(e.to_string());
         // Everything that can refuse the move comes before it is written down: from then on what is in `to` is ours.
         fsmove::check_free(&to, &saved.files).map_err(failed)?;
@@ -3326,6 +3402,127 @@ mod tests {
         (req.output_dir, req.patience) = (Some(root.clone()), Duration::from_secs(1));
         assert!(matches!(engine.add(req).await, Err(EngineError::Timeout)));
         assert!(engine.list().await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Switching a proxy on ends the lookups that run without it, at once: a magnet's is asked for again by the manager, an
+    /// address is fetched again here, through the proxy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_proxy_switched_on_ends_the_lookups_already_running() {
+        let root = scratch("lookup-proxy");
+        let direct = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine = Arc::new(RqbitEngine::new(engine_cfg(&root, None)).await.unwrap());
+        let ask = |source: AddSource| {
+            let mut req = AddRequest::new(source);
+            req.patience = Duration::from_secs(60);
+            let engine = engine.clone();
+            tokio::spawn(async move { engine.add(req).await })
+        };
+        let soon = Duration::from_secs(10);
+        // Both are answered by nobody: the connection is taken and then nothing is said.
+        let magnet = ask(AddSource::Magnet(format!("magnet:?xt=urn:btih:{}&tr=http://{}/announce", "7".repeat(40), direct.local_addr().unwrap())));
+        let _held = tokio::time::timeout(soon, direct.accept()).await.expect("the tracker is asked directly").unwrap();
+        let address = ask(AddSource::Url(format!("http://{}/x.torrent", direct.local_addr().unwrap())));
+        let _held_too = tokio::time::timeout(soon, direct.accept()).await.expect("the address is fetched directly").unwrap();
+
+        let n = NetworkConfig { proxy: Some(format!("socks5://{}", proxy.local_addr().unwrap())), ..Default::default() };
+        engine.set_network(n).await.unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(2), magnet).await.expect("the old lookup is still running").unwrap();
+        assert!(matches!(r, Err(EngineError::Timeout)), "{r:?}");
+        tokio::time::timeout(soon, proxy.accept()).await.expect("the address is asked for again, through the proxy").unwrap();
+        address.abort();
+        assert!(tokio::time::timeout(Duration::from_secs(1), direct.accept()).await.is_err(), "somebody still goes around the proxy");
+
+        // Asked while the old session has stopped and the new one isn't there yet: it waits instead of failing at once.
+        let rebuilding = engine.rebuild.lock().await;
+        engine.session().stop().await;
+        let early = engine.inspect(AddSource::Magnet("7".repeat(40)));
+        assert!(tokio::time::timeout(Duration::from_millis(500), early).await.is_err(), "it gave up on the stopped session");
+        drop(rebuilding);
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The notes on moves are plain files. One that was tampered with must not get Drift to move or delete files that are
+    /// not the torrent's.
+    #[tokio::test]
+    async fn a_tampered_note_on_a_move_touches_no_file() {
+        let root = scratch("tampered-move");
+        let state = root.join("state");
+        let make = async |name: &str| {
+            std::fs::write(root.join(name), name).unwrap();
+            let t = create_torrent(&root.join(name), CreateTorrentOptions::default(), &BlockingSpawner::new(1)).await.unwrap();
+            (t.info_hash().as_string(), base64::prelude::BASE64_STANDARD.encode(t.as_bytes().unwrap()))
+        };
+        let (hash, torrent) = make("a.bin").await;
+        let (_, other) = make("b.bin").await;
+        let note = |hash: &str, torrent: &str, rel: &str, from: &Path, to: &Path| Move {
+            torrent: Saved { hash: hash.into(), torrent: torrent.into(), paused: true, only_files: None, limits: Default::default(), output: from.to_path_buf(), files: vec![] },
+            to: to.to_path_buf(),
+            files: vec![(rel.into(), 5)],
+            moved: false,
+        };
+        let (from, to) = (root.join("from/x"), root.join("to/x"));
+        let name = format!("{hash}.json");
+        let long = root.join("to/evil.txt").to_string_lossy().into_owned();
+        let cases = [
+            ("a file of another torrent", name.as_str(), note(&hash, &torrent, "evil.txt", &from, &to), false),
+            ("a way out", &name, note(&hash, &torrent, "../evil.txt", &from, &to), false),
+            ("a full path", &name, note(&hash, &torrent, &long, &from, &to), false),
+            ("another file name", "0123.json", note(&hash, &torrent, "a.bin", &from, &to), false),
+            ("another torrent inside", &name, note(&hash, &other, "b.bin", &from, &to), false),
+            ("Drift's own folder", &name, note(&hash, &torrent, "a.bin", &from, &state.join("moves/x")), false),
+            ("an honest one", &name, note(&hash, &torrent, "a.bin", &from, &to), true),
+            ("a torrent an older Drift saved there, on its way out", &name, note(&hash, &torrent, "a.bin", &state.join("x"), &to), true),
+        ];
+        for (what, file, mv, honest) in cases {
+            for d in ["from", "to", "state"] {
+                let _ = std::fs::remove_dir_all(root.join(d));
+            }
+            std::fs::create_dir_all(root.join("to/x")).unwrap();
+            let there = [root.join("to/evil.txt"), root.join("to/x/evil.txt"), root.join("to/x/a.bin"), root.join("to/x/b.bin")];
+            there.iter().for_each(|p| std::fs::write(p, "whole").unwrap());
+            let note = state.join("moves").join(file);
+            mv.save(&note).unwrap();
+            let (found, locked) = Move::unfinished(&state);
+            assert_eq!(found.len(), usize::from(honest), "{what}");
+            assert!(!locked && note.exists(), "{what}: it is left alone, and nothing waits for it");
+            assert_eq!(there.iter().filter(|p| p.exists()).count(), if honest { 3 } else { 4 }, "{what}: a file was moved");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Nor may a torrent bring such a note along, or a torrent list, by being saved where Drift keeps them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_is_downloaded_or_moved_into_the_session_folder() {
+        let root = scratch("own-folder");
+        let state = root.join("state");
+        // One file, but in folders: it goes into the save folder with those folders.
+        std::fs::create_dir_all(root.join("src/state/moves")).unwrap();
+        std::fs::write(root.join("src/state/moves/x.json"), payload()).unwrap();
+        let torrent = create_torrent(&root.join("src"), CreateTorrentOptions::default(), &BlockingSpawner::new(1)).await.unwrap().as_bytes().unwrap();
+        let engine = RqbitEngine::new(RqbitConfig { persistence_dir: Some(state.clone()), ..engine_cfg(&root.join("dl"), None) }).await.unwrap();
+        let add = async |dir: PathBuf| {
+            let mut req = AddRequest::new(AddSource::FileBytes(torrent.to_vec()));
+            (req.output_dir, req.paused) = (Some(dir), true);
+            engine.add(req).await
+        };
+        let mut own = vec![state.clone(), state.join("new/folder"), root.join("dl/../state"), root.clone()];
+        if cfg!(windows) {
+            own.push(root.join("STATE"));
+        }
+        let refused = |e: EngineError| crate::errors::ApiError::from(e).message.contains("Drift keeps its own data");
+        for dir in &own {
+            assert!(add(dir.clone()).await.is_err_and(refused), "{}", dir.display());
+        }
+        assert!(engine.list().await.unwrap().is_empty());
+        let id = add(root.join("dl")).await.unwrap();
+        for dir in &own {
+            assert!(engine.relocate(&id, dir).await.is_err_and(refused), "{}", dir.display());
+        }
+        assert_eq!(engine.list().await.unwrap().len(), 1);
+        engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 

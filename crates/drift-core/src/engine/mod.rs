@@ -35,12 +35,16 @@ pub enum EngineError {
     Backend(String),
 }
 
+/// Part of the `Backend` text when a torrent would be saved where Drift keeps its own files.
+pub const OWN_FOLDER: &str = "the folder is inside Drift's own session folder";
+
 pub type Result<T> = std::result::Result<T, EngineError>;
 
 #[async_trait]
 pub trait TorrentEngine: Send + Sync {
     /// Adding a torrent that is already managed returns its existing id. `Timeout` means the details didn't come within
-    /// `AddRequest::patience`: nothing was added, and asking again is how to keep waiting.
+    /// `AddRequest::patience`, or that `set_network` ended the lookup: nothing was added, and asking again is how to keep
+    /// waiting.
     async fn add(&self, req: AddRequest) -> Result<TorrentId>;
     /// Read a torrent's name and file list without starting it. Magnets are resolved from peers and
     /// may return `Timeout`.
@@ -75,7 +79,7 @@ pub trait TorrentEngine: Send + Sync {
     /// is left alone. Setting the cap it already has does nothing.
     async fn set_live_limits(&self, id: &TorrentId, limits: Limits) -> Result<()>;
     /// Applies networking settings. Anything that changed restarts the engine's session, which briefly
-    /// interrupts transfers; unchanged settings are a no-op.
+    /// interrupts transfers and ends running lookups (`Timeout`); unchanged settings are a no-op.
     async fn set_network(&self, cfg: NetworkConfig) -> Result<()>;
     async fn network_status(&self) -> Result<NetworkStatus>;
 }

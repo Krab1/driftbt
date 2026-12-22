@@ -532,6 +532,7 @@
   "Can't update while torrent initializing, try again later.": "No se puede actualizar mientras el torrent se inicializa; inténtalo más tarde.",
   "The torrent engine hit a problem. Try again.": "El motor de torrents ha tenido un problema. Inténtalo de nuevo.",
   "Drift is still moving this torrent. Try again when that is done.": "Drift todavía está moviendo este torrent. Inténtalo de nuevo cuando termine.",
+  "Drift keeps its own data in that folder. Choose another one.": "Drift guarda sus propios datos en esa carpeta. Elige otra.",
   "With a proxy set, this magnet has no tracker Drift can use.": "Con un proxy configurado, este enlace magnet no tiene ningún tracker que Drift pueda usar.",
   "Drift can't use this torrent: its file list is damaged or in a format that isn't supported.": "Drift no puede usar este torrent: su lista de archivos está dañada o en un formato no compatible.",
   "Nobody has sent this torrent's details yet. Still looking…": "Nadie ha enviado aún los detalles de este torrent. Seguimos buscando…",

@@ -72,6 +72,9 @@ impl From<crate::engine::EngineError> for ApiError {
                 if raw.contains("this torrent is being moved") {
                     return Self::new("engine", "Drift is still moving this torrent. Try again when that is done.").with_detail(raw);
                 }
+                if raw.contains(crate::engine::OWN_FOLDER) {
+                    return Self::new("engine", "Drift keeps its own data in that folder. Choose another one.").with_detail(raw);
+                }
                 // Without a proxy there is always local discovery to ask, so this only comes up with one.
                 if raw.contains("no known way to resolve peers") {
                     return Self::new("engine", "With a proxy set, this magnet has no tracker Drift can use.").with_detail(raw);

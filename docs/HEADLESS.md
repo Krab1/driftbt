@@ -19,6 +19,8 @@ First start creates the **access token** (256 random bits, kept in `<data-dir>/s
 
 Stop it with Ctrl+C: it saves the session and exits.
 
+If `settings.json` is there but can't be read (another program holds it, or it is damaged), the server says so and exits without starting any torrent, because the proxy and the VPN guard are set in it. Put back a good copy, or delete it to start over with the first-run settings.
+
 ## One program per data folder
 
 A lock file (`drift.lock`) keeps the desktop app and the server, or two servers, from sharing one data folder. The second one refuses to start and says why. The lock is released by the OS when the first exits, however it exits. Give the server its own `--data-dir`.

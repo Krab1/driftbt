@@ -2,7 +2,8 @@
 //! and a failure part-way puts everything back so the torrent is never left split across two places. Originals of copied
 //! files are only deleted after the caller has noted that the move is done, so `settle` can always tell which side counts.
 
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -67,9 +68,10 @@ pub fn move_files(from: &Path, to: &Path, files: &[Item], commit: impl FnOnce() 
     Ok(())
 }
 
-/// Ends a move that stopped part way, on the side that counts: `to` if it was committed (`moved`), `from` if not. Only
-/// renames and deletes, so it is quick, and doing it again does no harm. An error means a file is still on the wrong side
-/// (the others are done); a spare copy that can't be deleted is only logged.
+/// Ends a move that stopped part way, on the side that counts: `to` if it was committed (`moved`), `from` if not. Doing it
+/// again does no harm. It renames and deletes; only a file that is whole on both sides of a move being undone is read, to
+/// tell a copy from somebody else's file. An error means a file is still on the wrong side, or on neither (its drive may be
+/// away); the others are done. A spare copy that can't be deleted is only logged.
 pub fn settle(from: &Path, to: &Path, files: &[Item], moved: bool) -> io::Result<()> {
     let len = |p: &Path| std::fs::metadata(p).ok().map(|m| m.len());
     let one = |(r, original): &Item| -> io::Result<()> {
@@ -89,7 +91,11 @@ pub fn settle(from: &Path, to: &Path, files: &[Item], moved: bool) -> io::Result
                 return Ok(());
             }
             if len(&src) == len(&dst) {
-                delete_spare(&dst);
+                // The same length is no proof: the move may not have got to this file, and this one was always here.
+                // ponytail: read again on every retry while another file of the move is stuck; remember it if that is ever slow.
+                if same_bytes(&src, &dst)? {
+                    delete_spare(&dst);
+                }
                 return Ok(());
             }
             if len(&dst) != Some(*original) {
@@ -104,13 +110,13 @@ pub fn settle(from: &Path, to: &Path, files: &[Item], moved: bool) -> io::Result
         } else {
             false
         };
-        if empty_stand_in || dst.try_exists()? {
-            if let Some(p) = src.parent() {
-                std::fs::create_dir_all(p)?;
-            }
-            std::fs::rename(&dst, &src)?;
+        if !empty_stand_in && !dst.try_exists()? {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} is in neither folder", r.display())));
         }
-        Ok(())
+        if let Some(p) = src.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::fs::rename(&dst, &src)
     };
     let mut result = Ok(());
     for f in files {
@@ -127,6 +133,22 @@ pub fn settle(from: &Path, to: &Path, files: &[Item], moved: bool) -> io::Result
         }
     }
     result
+}
+
+fn same_bytes(a: &Path, b: &Path) -> io::Result<bool> {
+    let (mut a, mut b) = (File::open(a)?, File::open(b)?);
+    let (mut x, mut y) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let n = a.read(&mut x)?;
+        if n == 0 {
+            return Ok(b.read(&mut y)? == 0);
+        }
+        match b.read_exact(&mut y[..n]) {
+            Ok(()) if x[..n] == y[..n] => {}
+            Err(e) if e.kind() != io::ErrorKind::UnexpectedEof => return Err(e),
+            _ => return Ok(false),
+        }
+    }
 }
 
 /// The name a copy has until it is whole, so that half a copy is never taken for a file, nor somebody's file for a copy.
@@ -163,6 +185,7 @@ fn bring(src: &Path, dst: &Path) -> io::Result<()> {
     if copy_file(src, &part)? != std::fs::metadata(src)?.len() {
         return Err(io::Error::other("the copy came out a different size"));
     }
+    flush(&part)?;
     for wait in [100, 300, 0] {
         match dst.try_exists()? {
             true => return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists", dst.display()))),
@@ -174,6 +197,37 @@ fn bring(src: &Path, dst: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Gets a finished copy onto the disk itself. Windows only does that for a file opened for writing, which a read-only one
+/// (copies keep that) refuses.
+fn flush(p: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    let locked = {
+        let perms = std::fs::metadata(p)?.permissions();
+        perms.readonly().then_some(perms)
+    };
+    #[cfg(windows)]
+    if let Some(perms) = &locked {
+        let mut open = perms.clone();
+        #[allow(clippy::permissions_set_readonly_false)] // Windows: only clears the read-only mark
+        open.set_readonly(false);
+        std::fs::set_permissions(p, open)?;
+    }
+    let sync = || File::options().read(true).write(cfg!(windows)).open(p).and_then(|f| crate::jsonfile::sync(&f));
+    let mut result = sync();
+    for wait in [100, 300] {
+        if result.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        result = sync();
+    }
+    #[cfg(windows)]
+    if let Some(perms) = locked {
+        std::fs::set_permissions(p, perms)?;
+    }
+    result
 }
 
 /// A plain copy, except that a sparse file stays sparse. The engine only writes the parts of a skipped file that share a
@@ -358,18 +412,51 @@ mod tests {
     fn undoing_a_move_only_deletes_what_the_move_made() {
         let root = scratch("whose");
         let (from, to) = (root.join("from"), root.join("to"));
-        let files: Vec<Item> = ["emptied", "replaced", "foreign", "half", "copied"].iter().map(|n| (PathBuf::from(n), 5)).collect();
-        for (name, old, new) in [("emptied", "", "whole"), ("replaced", "new", "whole"), ("foreign", "whole", "somebody's"), ("half", "whole", ""), ("copied", "whole", "whole")] {
+        let files: Vec<Item> = ["emptied", "replaced", "foreign", "lookalike", "half", "copied"].iter().map(|n| (PathBuf::from(n), 5)).collect();
+        for (name, old, new) in [("emptied", "", "whole"), ("replaced", "new", "whole"), ("foreign", "whole", "somebody's"), ("lookalike", "whole", "other"), ("half", "whole", ""), ("copied", "whole", "whole")] {
             put(&from.join(name), old);
             put(&if name == "half" { part(&to.join(name)) } else { to.join(name) }, new);
         }
         assert!(settle(&from, &to, &files, false).is_err(), "one can't be put back over another file");
         let read = |p: PathBuf| std::fs::read_to_string(p).ok();
-        for (name, old, new) in [("emptied", "whole", None), ("replaced", "new", Some("whole")), ("foreign", "whole", Some("somebody's")), ("half", "whole", None), ("copied", "whole", None)] {
+        for (name, old, new) in [("emptied", "whole", None), ("replaced", "new", Some("whole")), ("foreign", "whole", Some("somebody's")), ("lookalike", "whole", Some("other")), ("half", "whole", None), ("copied", "whole", None)] {
             assert_eq!((read(from.join(name)).as_deref(), read(to.join(name)).as_deref()), (Some(old), new), "{name}");
         }
         assert!(!part(&to.join("half")).exists());
         std::fs::remove_dir_all(root).ok();
+    }
+
+    /// A drive that is away right now looks like this: the move is not undone, so whoever asked must keep asking.
+    #[test]
+    fn undoing_a_move_whose_file_is_on_neither_side_is_not_done() {
+        let root = scratch("neither");
+        let (from, to) = (root.join("from"), root.join("to"));
+        put(&to.join("b.bin"), "b");
+        let e = settle(&from, &to, &[("gone.bin".into(), 5), ("b.bin".into(), 1)], false).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(from.join("b.bin").exists(), "the others are still put back");
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// A copy is on the disk before it gets its real name. The rename here is refused, so what was flushed came before it.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_is_flushed_before_it_gets_its_name() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = scratch("flush");
+        let (src, dst) = (root.join("a.bin"), root.join("to/a.bin"));
+        put(&src, "a");
+        put(&dst, "in the way");
+        // Read-only files are copied as read-only, which must not stop the flush.
+        let mut p = std::fs::metadata(&src).unwrap().permissions();
+        p.set_readonly(true);
+        std::fs::set_permissions(&src, p.clone()).unwrap();
+        const FILE_SHARE_READ: u32 = 1;
+        let _held = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&src).unwrap();
+        let before = crate::jsonfile::SYNCS.get();
+        assert_eq!(bring(&src, &dst).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(crate::jsonfile::SYNCS.get(), before + 1);
+        assert!(std::fs::metadata(part(&dst)).unwrap().permissions().readonly(), "the copy is read-only like the original");
     }
 
     /// `b.bin` can't be renamed (as when moving to another drive), so it is copied: the original stays until the commit, and

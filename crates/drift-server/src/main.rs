@@ -103,10 +103,10 @@ async fn run() -> Result<(), String> {
 
     let data_dir = args.data_dir.clone();
     let store: Arc<dyn SettingsStore> = Arc::new(JsonFileStore::new(data_dir.join("settings.json")));
-    let mut settings = store.load();
+    let mut settings = store.load().map_err(|e| e.to_string())?;
     if settings.download_dir.is_none() {
         settings.download_dir = Some(data_dir.join("downloads"));
-        // Only a first run writes the file; an unreadable existing one must not be replaced by stand-in values.
+        // Only a first run writes the file.
         if !data_dir.join("settings.json").exists() {
             let _ = store.save(&settings);
         }

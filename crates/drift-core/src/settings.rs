@@ -1,6 +1,7 @@
 //! App settings and the store contract. JSON file, versioned, forward-only migrations.
 
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use crate::jsonfile::JsonFile;
 
@@ -172,8 +173,9 @@ impl Settings {
 
 /// Persistence contract, consumed by the composition root and `core` services.
 pub trait SettingsStore: Send + Sync {
-    /// Never fails: a missing or unreadable file yields defaults.
-    fn load(&self) -> Settings;
+    /// No file yet (a first run) yields the defaults. A file that is there but can't be used is an error, in words for the
+    /// user: the proxy and the VPN guard are in it, so nothing may connect without it.
+    fn load(&self) -> std::io::Result<Settings>;
     fn save(&self, settings: &Settings) -> std::io::Result<()>;
 }
 
@@ -208,14 +210,24 @@ fn parse(bytes: &[u8]) -> Option<Settings> {
     serde_json::from_value(migrate(v)).ok()
 }
 
+/// Shown as it is, before there is a window or a known language.
+fn cannot_start(path: &Path, e: &std::io::Error) -> std::io::Error {
+    let what_now = if e.kind() == ErrorKind::InvalidData {
+        "The file is damaged. Put back a good copy of it. Or delete it to start over: Drift then runs with its first-run settings, without a proxy or VPN guard, until you set them again."
+    } else {
+        "Another program may be using the file. Close that program or restart the computer, then start Drift again."
+    };
+    std::io::Error::new(e.kind(), format!("Drift didn't start because it can't read its settings:\n{}\n\nYour proxy and VPN guard are set there, so no torrent was started without them.\n\n{what_now}\n\n({e})", path.display()))
+}
+
 impl SettingsStore for JsonFileStore {
-    fn load(&self) -> Settings {
-        let mut s = self.file.load(parse).unwrap_or_default();
+    fn load(&self) -> std::io::Result<Settings> {
+        let mut s = self.file.load_or_refuse(parse).map_err(|e| cannot_start(self.file.path(), &e))?.unwrap_or_default();
         // A hand-edited code that isn't one would make every later save fail.
         if !crate::settings_check::language_ok(&s.language) {
             s.language = "system".into();
         }
-        s
+        Ok(s)
     }
 
     fn save(&self, settings: &Settings) -> std::io::Result<()> {
@@ -244,7 +256,7 @@ mod tests {
         let store = JsonFileStore::new(dir.join("settings.json"));
         let s = Settings { download_dir: Some("D:/dl".into()), theme: Theme::Dark, ..Settings::default() };
         store.save(&s).unwrap();
-        assert_eq!(store.load(), s);
+        assert_eq!(store.load().unwrap(), s);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -264,16 +276,16 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(400));
             drop(held);
         });
-        assert_eq!(store.load(), mine);
+        assert_eq!(store.load().unwrap(), mine);
         release.join().unwrap();
 
-        // Held for longer than the wait: the defaults come back, but nothing is allowed to overwrite the real file.
+        // Held for longer than the wait: an error, never the defaults, and nothing is allowed to overwrite the real file.
         let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
-        assert_eq!(store.load(), Settings::default());
+        assert!(store.load().unwrap_err().to_string().contains("settings.json"));
         assert!(store.save(&Settings::default()).is_err());
         drop(held);
         assert_eq!(std::fs::read(&path).map(|b| parse(&b)).unwrap(), Some(mine.clone()));
-        assert_eq!(store.load(), mine, "readable again, saving works again");
+        assert_eq!(store.load().unwrap(), mine, "readable again, saving works again");
         store.save(&mine).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -292,7 +304,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         std::fs::write(&path, br#"{"schema":1,"download_dir":"D:/x","theme":"dark"}"#).unwrap();
-        let s = JsonFileStore::new(&path).load();
+        let s = JsonFileStore::new(&path).load().unwrap();
         assert_eq!(s.theme, Theme::Dark);
         assert!(s.notify_on_complete && !s.limits_enabled);
         assert_eq!(s.language, "system", "a file from before languages follows the computer");
@@ -305,9 +317,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         std::fs::write(&path, br#"{"schema":1,"language":"pt_BR"}"#).unwrap();
-        assert_eq!(JsonFileStore::new(&path).load().language, "system");
+        assert_eq!(JsonFileStore::new(&path).load().unwrap().language, "system");
         std::fs::write(&path, br#"{"schema":1,"language":"pt-BR"}"#).unwrap();
-        assert_eq!(JsonFileStore::new(&path).load().language, "pt-BR");
+        assert_eq!(JsonFileStore::new(&path).load().unwrap().language, "pt-BR");
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -317,7 +329,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         std::fs::write(&path, br#"{"download_folder":"E:/old","theme":"light","future_field":1}"#).unwrap();
-        let s = JsonFileStore::new(&path).load();
+        let s = JsonFileStore::new(&path).load().unwrap();
         assert_eq!(s.schema, CURRENT_SCHEMA);
         assert_eq!(s.download_dir, Some("E:/old".into()));
         assert_eq!(s.theme, Theme::Light);
@@ -332,20 +344,27 @@ mod tests {
         let mut bytes = vec![0xEF, 0xBB, 0xBF];
         bytes.extend_from_slice(br#"{"schema":1,"theme":"dark"}"#);
         std::fs::write(&path, bytes).unwrap();
-        let s = JsonFileStore::new(&path).load();
+        let s = JsonFileStore::new(&path).load().unwrap();
         assert_eq!(s.theme, Theme::Dark);
         assert!(!bad_path(&path).exists(), "a BOM must not be treated as corruption");
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Not moved aside either: then the next start would find no file, take the defaults and connect without the proxy.
     #[test]
-    fn corrupt_file_gives_defaults_and_is_kept() {
+    fn a_corrupt_file_is_an_error_every_time_and_is_left_alone() {
         let dir = tmp("bad");
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         std::fs::write(&path, b"{ not json").unwrap();
-        assert_eq!(JsonFileStore::new(&path).load(), Settings::default());
-        assert!(bad_path(&path).exists());
+        for _ in 0..2 {
+            let store = JsonFileStore::new(&path);
+            assert!(store.load().unwrap_err().to_string().contains("settings.json"));
+            assert!(store.save(&Settings::default()).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(JsonFileStore::new(&path).load().unwrap(), Settings::default(), "no file is a first run");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

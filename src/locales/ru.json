@@ -539,6 +539,7 @@
   "Can't update while torrent initializing, try again later.": "Нельзя изменить, пока торрент инициализируется, попробуйте позже.",
   "The torrent engine hit a problem. Try again.": "Возникла проблема в движке торрентов. Попробуйте ещё раз.",
   "Drift is still moving this torrent. Try again when that is done.": "Drift ещё перемещает этот торрент. Попробуйте снова, когда закончится.",
+  "Drift keeps its own data in that folder. Choose another one.": "В этой папке Drift хранит свои данные. Выберите другую.",
   "With a proxy set, this magnet has no tracker Drift can use.": "Когда задан прокси, у этой магнет-ссылки нет трекера, который Drift может использовать.",
   "Drift can't use this torrent: its file list is damaged or in a format that isn't supported.": "Drift не может использовать этот торрент: список файлов повреждён или в неподдерживаемом формате.",
   "Nobody has sent this torrent's details yet. Still looking…": "Сведения об этом торренте пока никто не прислал. Поиск продолжается…",

@@ -186,11 +186,10 @@ fn main() {
                 None => return Err("Another Drift (the app or the headless server) is already using this data folder.".into()),
             }
             let store: Arc<dyn SettingsStore> = Arc::new(JsonFileStore::new(data_dir.join("settings.json")));
-            let mut settings = store.load();
+            let mut settings = store.load().unwrap_or_else(|e| platform::stop_with_message(&e.to_string()));
             if settings.download_dir.is_none() {
                 settings.download_dir = app.path().download_dir().ok();
-                // Only a first run writes the file. If it exists but couldn't be read, these are stand-in values and
-                // must not replace what the user chose.
+                // Only a first run writes the file.
                 if !data_dir.join("settings.json").exists() {
                     let _ = store.save(&settings);
                 }

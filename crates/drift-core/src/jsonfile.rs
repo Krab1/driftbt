@@ -1,7 +1,7 @@
 //! Shared bits of the JSON file stores: BOM-tolerant reads, crash-safe writes, and never writing over a file that
 //! couldn't be read.
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -22,9 +22,7 @@ impl JsonFile {
         Self { path: path.into(), unreadable: Default::default() }
     }
 
-    /// `None` when there is nothing usable: no file, one that can't be read, or one `parse` refuses (which is then
-    /// kept aside as `.json.bad`).
-    pub fn load<T>(&self, parse: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+    fn read(&self) -> std::io::Result<Vec<u8>> {
         // A file that is there but can't be read this instant (a virus scanner or the installer has it) is not "no
         // file yet": look again before giving up.
         let mut read = std::fs::read(&self.path);
@@ -36,7 +34,13 @@ impl JsonFile {
             read = std::fs::read(&self.path);
         }
         self.unreadable.store(read.as_ref().is_err_and(|e| e.kind() != ErrorKind::NotFound), Ordering::Relaxed);
-        let parsed = parse(strip_bom(&read.ok()?));
+        read
+    }
+
+    /// `None` when there is nothing usable: no file, one that can't be read, or one `parse` refuses (which is then
+    /// kept aside as `.json.bad`).
+    pub fn load<T>(&self, parse: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+        let parsed = parse(strip_bom(&self.read().ok()?));
         // Keep a file that makes no sense for inspection; if it can't be moved aside, leave it alone.
         if parsed.is_none() && std::fs::rename(&self.path, self.path.with_extension("json.bad")).is_err() {
             self.unreadable.store(true, Ordering::Relaxed);
@@ -44,9 +48,25 @@ impl JsonFile {
         parsed
     }
 
+    /// For a file that must not be done without: `None` only when there is none. One that can't be read is an error, and so
+    /// is one `parse` refuses (`InvalidData`), which stays where it is so that the next start doesn't take it for missing.
+    pub fn load_or_refuse<T>(&self, parse: impl FnOnce(&[u8]) -> Option<T>) -> std::io::Result<Option<T>> {
+        let bytes = match self.read() {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            r => r?,
+        };
+        let parsed = parse(strip_bom(&bytes));
+        self.unreadable.store(parsed.is_none(), Ordering::Relaxed);
+        parsed.map(Some).ok_or_else(|| ErrorKind::InvalidData.into())
+    }
+
     /// `load` for a plain serde type.
     pub fn load_json<T: DeserializeOwned>(&self) -> Option<T> {
         self.load(|b| serde_json::from_slice(b).ok())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn readable(&self) -> bool {
@@ -67,12 +87,44 @@ pub fn strip_bom(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often this thread flushed a file to the disk.
+    pub(crate) static SYNCS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Has the disk itself write the file down. Renaming a file into place before that can leave an empty one after a power cut.
+pub(crate) fn sync(f: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(test)]
+    SYNCS.set(SYNCS.get() + 1);
+    f.sync_all()
+}
+
 /// Write to a temp file, then rename, so a crash never leaves a half-written file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)?;
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(bytes)?;
+    sync(&f)?;
+    drop(f);
     std::fs::rename(tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rename is refused here (a folder has the name), so the flush that was counted came before it.
+    #[test]
+    fn a_file_is_flushed_before_it_replaces_the_old_one() {
+        let dir = std::env::temp_dir().join(format!("drift-json-sync-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("x.json/taken")).unwrap();
+        let before = SYNCS.get();
+        assert!(write_atomic(&dir.join("x.json"), b"{}").is_err());
+        assert_eq!(SYNCS.get(), before + 1);
+        std::fs::remove_dir_all(dir).ok();
+    }
 }

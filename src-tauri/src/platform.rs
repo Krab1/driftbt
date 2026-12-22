@@ -84,6 +84,20 @@ pub mod autostart {
     }
 }
 
+/// Drift can't start. Says why in a system message box (there is no window yet, and no console to print to), then ends.
+pub fn stop_with_message(message: &str) -> ! {
+    eprintln!("{message}");
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND};
+        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let (text, title) = (wide(message), wide("Drift"));
+        // SAFETY: both texts end in a NUL and outlive the call, which returns when the box is closed.
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
+    }
+    std::process::exit(1)
+}
+
 /// Opens a file with whatever the user has set as its default app.
 pub fn open_default(path: &Path) {
     // Tests set this to read the generated file instead of launching the user's media player.

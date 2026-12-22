@@ -158,7 +158,7 @@ mod tests {
         assert_eq!(t.values["indexers"][1]["enabled"], false);
         assert_eq!(t.secrets_set, ["indexers.prowlarr.apikey"], "the key came along, the keyless one has none");
         assert!(!secrets.has("prowlarr"), "and the old copy is deleted");
-        assert!(store.load().plugins.contains(&"torznab".to_string()), "saved to disk");
+        assert!(store.load().unwrap().plugins.contains(&"torznab".to_string()), "saved to disk");
 
         // Running it again changes nothing.
         let before = settings.lock().unwrap().clone();
