@@ -336,7 +336,7 @@ export interface Settings {
   listen_port: number | null;
   upnp: boolean;
   dht: boolean;
-  /** socks5://[user:pass@]host:port. A proxy turns DHT and incoming connections off. */
+  /** socks5://[user:pass@]host:port. A proxy turns DHT, UDP trackers, local discovery and incoming connections off. */
   proxy: string | null;
   ip_filter: IpFilterSettings;
   schedule: Schedule;

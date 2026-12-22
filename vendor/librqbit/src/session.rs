@@ -120,6 +120,8 @@ pub struct Session {
     reqwest_client: reqwest::Client,
     udp_tracker_client: UdpTrackerClient,
     disable_trackers: bool,
+    // DRIFT PATCH: see SessionOptions.
+    disable_udp_trackers: bool,
 
     // Lifecycle management
     cancellation_token: CancellationToken,
@@ -434,6 +436,9 @@ pub struct SessionOptions {
     /// Disable tracker communication
     pub disable_trackers: bool,
 
+    /// DRIFT PATCH (see vendor/README.md): use only http(s) trackers. UDP can't go through the SOCKS proxy.
+    pub disable_udp_trackers: bool,
+
     /// Enable fastresume, to restore state quickly after restart.
     pub fastresume: bool,
 
@@ -494,6 +499,7 @@ impl Default for SessionOptions {
             dht: Some(DhtSessionConfig::default()),
             bind_device_name: None,
             disable_trackers: false,
+            disable_udp_trackers: false,
             fastresume: false,
             persistence: None,
             peer_id: None,
@@ -811,6 +817,7 @@ impl Session {
                 ipv4_only: opts.ipv4_only,
                 trackers: opts.trackers,
                 disable_trackers: opts.disable_trackers,
+                disable_udp_trackers: opts.disable_udp_trackers,
                 peer_limit: opts.peer_limit,
                 client_name_and_version,
 
@@ -1568,6 +1575,12 @@ impl Session {
             trackers.clear();
         }
 
+        // DRIFT PATCH: every way a torrent gets its trackers comes through here. Before the private torrent's list is
+        // cut to one below, so that one is a tracker that can be used.
+        let usable =
+            |u: &url::Url| !self.disable_udp_trackers || matches!(u.scheme(), "http" | "https");
+        trackers.retain(usable);
+
         if is_private && trackers.len() > 1 {
             warn!(
                 ?info_hash,
@@ -1575,7 +1588,7 @@ impl Session {
             );
             trackers.truncate(1);
         } else if !self.disable_trackers {
-            trackers.extend(self.trackers.iter().cloned());
+            trackers.extend(self.trackers.iter().filter(|u| usable(u)).cloned());
         }
 
         let tracker_rx_stats = PeerRxTorrentInfo {

@@ -106,7 +106,7 @@
       <button class="btn" disabled={!!busy} onclick={() => apply("proxy", { proxy: proxyText.trim() || null })}>{s.proxy ? t("Update") : t("Use proxy")}</button>
       {#if s.proxy}<button class="btn" disabled={!!busy} onclick={() => { proxyText = ""; apply("proxy", { proxy: null }); }}>{t("Remove")}</button>{/if}
     </div>
-    <small>{t("Outgoing connections go through the proxy. Incoming connections and DHT are switched off while it is set, so your real address isn't exposed around it.")}</small>
+    <small>{t("Torrent connections go through the proxy. Incoming connections, DHT, UDP trackers and local discovery are switched off while it is set, so you may find fewer peers. Search, IP lists, plugin downloads and updates don't use the proxy.")}</small>
   </div>
 
   <div class="field">

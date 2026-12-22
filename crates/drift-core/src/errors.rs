@@ -69,6 +69,10 @@ impl From<crate::engine::EngineError> for ApiError {
                 if UNREADABLE.iter().any(|u| raw.contains(u)) {
                     return Self::new("unreadable", "Drift can't use this torrent: its file list is damaged or in a format that isn't supported.").with_detail(raw);
                 }
+                // Without a proxy there is always local discovery to ask, so this only comes up with one.
+                if raw.contains("no known way to resolve peers") {
+                    return Self::new("engine", "With a proxy set, this magnet has no tracker Drift can use.").with_detail(raw);
+                }
                 // The engine won't change a torrent's files while it is still checking what is on disk; it works a moment later.
                 let message = if raw.contains("initializing torrent") { "Can't update while torrent initializing, try again later." } else { "The torrent engine hit a problem. Try again." };
                 Self::new("engine", message).with_detail(raw)

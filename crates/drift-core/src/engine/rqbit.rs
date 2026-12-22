@@ -1060,22 +1060,17 @@ fn identity() -> (librqbit::dht::Id20, String) {
     (librqbit::generate_azereus_style(*b"DR", (major % 10, minor % 10, patch / 10 % 10, patch % 10)), format!("Drift {}", env!("CARGO_PKG_VERSION")))
 }
 
-async fn build_session(cfg: &RqbitConfig) -> Result<(Arc<Session>, Link)> {
+fn session_options(cfg: &RqbitConfig) -> SessionOptions {
     let mut opts = SessionOptions::default();
     (opts.peer_id, opts.client_name_and_version) = (Some(identity().0), Some(identity().1));
-    #[cfg(windows)]
-    let link = sparse_storage::SessionLink::default();
-    #[cfg(not(windows))]
-    let link: Link = ();
-    #[cfg(windows)]
-    {
-        opts.default_storage_factory = Some(Box::new(sparse_storage::SparseFactory(link.clone())));
-    }
     let proxied = cfg.proxy.is_some();
-    // Behind a proxy only outgoing TCP can be proxied: DHT (UDP) and listening would expose the real address.
+    // Only outgoing TCP can go through the proxy: DHT, UDP trackers, local discovery and listening would expose the
+    // real address around it.
     if !cfg.dht || proxied {
         opts.dht = None;
     }
+    opts.disable_udp_trackers = proxied;
+    opts.disable_local_service_discovery = proxied;
     if !proxied {
         let mut listen = ListenerOptions::default();
         if let Some(addr) = cfg.listen {
@@ -1085,7 +1080,9 @@ async fn build_session(cfg: &RqbitConfig) -> Result<(Arc<Session>, Link)> {
         opts.listen = Some(listen);
     }
     if let Some(url) = &cfg.proxy {
-        opts.connect = Some(ConnectionOptions { proxy_url: Some(url.clone()), ..Default::default() });
+        // `socks5h`: the proxy looks up tracker names too, so this PC's DNS never sees them.
+        let url = url.replacen("socks5://", "socks5h://", 1);
+        opts.connect = Some(ConnectionOptions { proxy_url: Some(url), ..Default::default() });
     }
     if let Some(file) = &cfg.blocklist_file {
         opts.blocklist_url = Some(file_url(file));
@@ -1094,8 +1091,21 @@ async fn build_session(cfg: &RqbitConfig) -> Result<(Arc<Session>, Link)> {
         opts.persistence = Some(SessionPersistenceConfig::Json { folder: Some(dir.clone()) });
         opts.fastresume = true;
     }
+    opts
+}
+
+async fn build_session(cfg: &RqbitConfig) -> Result<(Arc<Session>, Link)> {
+    #[allow(unused_mut)]
+    let mut opts = session_options(cfg);
     #[cfg(windows)]
-    link.begin_restore();
+    let link = sparse_storage::SessionLink::default();
+    #[cfg(not(windows))]
+    let link: Link = ();
+    #[cfg(windows)]
+    {
+        opts.default_storage_factory = Some(Box::new(sparse_storage::SparseFactory(link.clone())));
+        link.begin_restore();
+    }
     let session = match Session::new_with_opts(cfg.output_dir.clone(), opts).await {
         Ok(s) => s,
         Err(e) => {
@@ -2788,6 +2798,55 @@ mod tests {
         assert_eq!(engine.session().ratelimits.get_download_bps().map(|n| n.get()), Some(500_000));
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// With a proxy, the only thing that leaves is TCP to the proxy, tracker names included: the UDP tracker hears nothing.
+    /// Without one the same torrent does reach it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_a_proxy_only_the_proxy_is_contacted() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root = scratch("proxy-leak");
+        let file = root.join("x.bin");
+        std::fs::write(&file, payload()).unwrap();
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let udp_tracker = format!("udp://{}/announce", udp.local_addr().unwrap());
+        let trackers = vec![udp_tracker.clone(), "http://tracker.invalid/announce".into()];
+        let torrent = create_torrent(&file, CreateTorrentOptions { trackers, ..Default::default() }, &BlockingSpawner::new(1)).await.unwrap().as_bytes().unwrap();
+        let mut buf = [0u8; 512];
+
+        let cfg = RqbitConfig { proxy: Some(format!("socks5://{}", proxy.local_addr().unwrap())), ..engine_cfg(&root.join("a"), None) };
+        let engine = RqbitEngine::new(cfg).await.unwrap();
+        engine.add(AddRequest::new(AddSource::FileBytes(torrent.to_vec()))).await.unwrap();
+        let (mut c, _) = tokio::time::timeout(Duration::from_secs(10), proxy.accept()).await.expect("the http tracker is asked through the proxy").unwrap();
+        c.read_exact(&mut buf[..2]).await.unwrap();
+        let methods = buf[1] as usize;
+        c.read_exact(&mut buf[..methods]).await.unwrap();
+        c.write_all(&[5, 0]).await.unwrap();
+        let n = c.read(&mut buf).await.unwrap();
+        assert!(buf[3] == 3 && String::from_utf8_lossy(&buf[..n]).contains("tracker.invalid"), "the proxy is given the name, so no DNS lookup is made here");
+        assert!(tokio::time::timeout(Duration::from_secs(3), udp.recv_from(&mut buf)).await.is_err(), "the UDP tracker was contacted around the proxy");
+
+        // A magnet that only has a UDP tracker has no way to be looked up, and says why.
+        let e = engine.add(AddRequest::new(AddSource::Magnet(format!("magnet:?xt=urn:btih:{}&tr={udp_tracker}", "7".repeat(40))))).await.unwrap_err();
+        assert_eq!(crate::errors::ApiError::from(e).message, "With a proxy set, this magnet has no tracker Drift can use.");
+        engine.shutdown().await;
+
+        let engine = RqbitEngine::new(engine_cfg(&root.join("b"), None)).await.unwrap();
+        engine.add(AddRequest::new(AddSource::FileBytes(torrent.to_vec()))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), udp.recv_from(&mut buf)).await.expect("without a proxy the UDP tracker is used").unwrap();
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_proxy_switches_off_everything_that_would_go_around_it() {
+        let direct = session_options(&RqbitConfig::default());
+        assert!(!direct.disable_udp_trackers && !direct.disable_local_service_discovery && direct.dht.is_some() && direct.listen.is_some());
+        let proxied = session_options(&RqbitConfig { proxy: Some("socks5://u:p@127.0.0.1:1080".into()), ..Default::default() });
+        assert!(proxied.disable_udp_trackers && proxied.disable_local_service_discovery && proxied.dht.is_none() && proxied.listen.is_none());
+        assert!(!proxied.disable_trackers, "http trackers do go through the proxy");
+        assert_eq!(proxied.connect.unwrap().proxy_url.as_deref(), Some("socks5h://u:p@127.0.0.1:1080"));
     }
 
     /// Add-dialog preview and input validation, no network needed (the torrent file carries its metadata).
