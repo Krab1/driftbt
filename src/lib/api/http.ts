@@ -59,9 +59,18 @@ async function call<T>(method: string, path: string, body?: unknown): Promise<T>
     throw { code: "unauthorized", message: t("Enter the access token for this server.") } satisfies ApiError;
   }
   const text = await res.text();
-  const data = text ? JSON.parse(text) : undefined;
-  if (!res.ok) throw (data && typeof data.message === "string" ? data : { code: "unknown", message: t("Something went wrong. Try again.") }) as ApiError;
-  return data as T;
+  let data;
+  let parsed = true;
+  try {
+    data = text ? JSON.parse(text) : undefined;
+  } catch {
+    // The server's own refusals and a proxy's error page are plain text.
+    parsed = false;
+  }
+  if (res.ok && parsed) return data as T;
+  if (data && typeof data.message === "string") throw data as ApiError;
+  const message = res.status === 413 ? t("That is too large for the server to accept.") : t("Something went wrong. Try again.");
+  throw { code: "unknown", message, detail: `HTTP ${res.status} ${text.slice(0, 500)}` } satisfies ApiError & { detail: string };
 }
 
 /** True when this origin is a drift-server. */

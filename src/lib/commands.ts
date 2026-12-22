@@ -1,4 +1,5 @@
 // The command palette's catalogue. Rebuilt every time the palette opens so it reflects the current selection.
+import { act, toggle } from "./actions";
 import { api } from "./api";
 import { N_, t, td } from "./i18n.svelte";
 import { torrents, type Filter, type SortKey } from "./stores/torrents.svelte";
@@ -29,16 +30,6 @@ const sorts: [SortKey, string][] = [
   ["eta", N_("Time left")],
 ];
 
-/** Runs an action, refreshes the list, and reports a plain-language error as a toast. */
-async function act(fn: () => Promise<unknown>) {
-  try {
-    await fn();
-    await torrents.refresh();
-  } catch (e) {
-    ui.fail(e);
-  }
-}
-
 // Checking counts: a torrent left out while its files are checked starts as soon as the check ends.
 const RUNNING = ["downloading", "seeding", "queued", "checking"];
 export const canPauseAll = () => torrents.all.some((t) => RUNNING.includes(t.state));
@@ -55,8 +46,8 @@ export function buildCommands(): Command[] {
     const g = t("Selected torrent");
     const player = ui.settings?.media_player !== false;
     if (player) add(g, "play", t("Play"), () => act(() => api.play(sel.id)));
-    if (sel.state === "paused") add(g, "resume", t("Resume"), () => act(() => api.resume(sel.id)), "Space");
-    else if (sel.state !== "error" && sel.state !== "checking") add(g, "pause", t("Pause"), () => act(() => api.pause(sel.id)), "Space");
+    if (sel.state === "paused") add(g, "resume", t("Resume"), () => toggle(sel), "Space");
+    else if (sel.state !== "error" && sel.state !== "checking") add(g, "pause", t("Pause"), () => toggle(sel), "Space");
     if (sel.queue_pos !== null) {
       add(g, "q-top", t("Move to top of queue"), () => act(() => api.moveInQueue(sel.id, "top")));
       add(g, "q-bottom", t("Move to bottom of queue"), () => act(() => api.moveInQueue(sel.id, "bottom")));

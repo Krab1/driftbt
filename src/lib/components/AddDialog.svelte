@@ -17,7 +17,8 @@
   let picker = $state<HTMLInputElement>();
   let category = $state<string>(torrents.category ?? "");
   const categories = $derived(ui.settings?.categories ?? []);
-  const savePath = $derived(categories.find((c) => c.name === category)?.save_path ?? ui.settings?.download_dir ?? "…");
+  const categoryPath = $derived(categories.find((c) => c.name === category)?.save_path);
+  const savePath = $derived(categoryPath ?? ui.settings?.download_dir ?? "…");
 
   const magnetLines = $derived(ui.draftMagnets.split(/\r?\n/).map((l) => l.trim()).filter(Boolean));
   const lineInput = (l: string, only_files?: number[]): AddInput =>
@@ -191,7 +192,8 @@
     <span>{tr("Save to")}</span>
     <div class="folder">
       <code title={savePath}>{savePath}</code>
-      <button class="btn" onclick={changeFolder}><Icon name="folder" />{tr("Change")}</button>
+      <!-- It changes the default for every torrent, so it isn't offered when the category decides the folder. -->
+      {#if !categoryPath}<button class="btn" onclick={changeFolder}><Icon name="folder" />{tr("Change default folder")}</button>{/if}
     </div>
   </div>
 

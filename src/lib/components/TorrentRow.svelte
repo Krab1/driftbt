@@ -80,6 +80,11 @@
         {#if t.priority !== "normal"}<span class="own" title={tr("Priority: a bigger or smaller share of the overall speed limit.")}>{t.priority === "high" ? tr("High priority") : tr("Low priority")}</span>{/if}
         {#if ui.simulated[t.id]}<span class="own sim" title={ui.simulated[t.id]}>{tr("Simulating")}</span>{/if}
         {#if caption}<span class="cap" class:bad={t.state === "error"} title={caption}>{caption}</span>{/if}
+        <!-- Beside the message it explains: the actions column has no room for a third button. -->
+        {#if t.state === "error" && t.error_detail}
+          <button class="details" onclick={(e) => { e.stopPropagation(); ui.detailView = { title: t.error ?? t.name, text: `${t.name}
+${t.error_detail}` }; }}>{tr("Details")}</button>
+        {/if}
       </span>
       <div class="bar" role="progressbar" aria-valuenow={pct} aria-valuemin="0" aria-valuemax="100" aria-label={tr("Progress")}>
         <i class={t.state} style="transform: scaleX({pct / 100})"></i>
@@ -90,10 +95,6 @@
     <div class="num r cell c-{c.key}" role="gridcell" title={c.key === "added" ? formatWhen(t.added_at) : c.key === "finished" ? formatWhen(t.finished_at) : c.key === "tracker" ? c.text(t) : undefined}>{c.text(t)}</div>
   {/each}
   <div class="actions" role="gridcell">
-    {#if t.state === "error" && t.error_detail}
-      <button class="btn ghost retry" onclick={(e) => { e.stopPropagation(); ui.detailView = { title: t.error ?? t.name, text: `${t.name}
-${t.error_detail}` }; }}>{tr("Details")}</button>
-    {/if}
     {#if t.state === "error"}
       <button class="btn ghost retry" onclick={(e) => { e.stopPropagation(); ontoggle(); }}>{tr("Retry")}</button>
     {/if}
@@ -192,6 +193,16 @@ ${t.error_detail}` }; }}>{tr("Details")}</button>
   }
   .cap.bad {
     color: var(--danger-fg);
+  }
+  .details {
+    flex: none;
+    border: 0;
+    background: none;
+    padding: 0;
+    font-size: 11px;
+    color: var(--accent-fg);
+    text-decoration: underline;
+    cursor: pointer;
   }
   .retry {
     height: 24px;

@@ -37,9 +37,12 @@
     await load();
   }
 
-  function port(e: Event): number | null {
-    const n = Math.floor(Number((e.currentTarget as HTMLInputElement).value));
-    return Number.isFinite(n) && n >= 1024 && n <= 65535 ? n : null;
+  /** Empty means a random port. Anything else out of range is refused and the box goes back to the port in use. */
+  function setPort(el: HTMLInputElement) {
+    const n = Math.floor(Number(el.value));
+    if (!el.validity.badInput && (el.value === "" || (n >= 1024 && n <= 65535))) return apply("port", { listen_port: el.value === "" ? null : n });
+    el.value = String(s.listen_port ?? "");
+    ui.toast(t("Use a port from 1024 to 65535, or leave it empty."), "error");
   }
 
   const age = (secs: number) => {
@@ -50,6 +53,8 @@
   const slug = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "list";
 
   async function addList(name: string, source: string) {
+    // Enter again before the save returns would append the same list twice.
+    if (busy) return;
     const f = s.ip_filter;
     name = name.trim();
     source = source.trim();
@@ -87,7 +92,7 @@
 {#key ui.settingsRev}
   <div class="field">
     <span>{t("Incoming connections")}</span>
-    <label class="inline">{t("Port")} <input type="number" min="1024" max="65535" inputmode="numeric" value={s.listen_port ?? ""} placeholder={t("Random")} disabled={!!busy} onchange={(e) => apply("port", { listen_port: port(e) })} /></label>
+    <label class="inline">{t("Port")} <input type="number" min="1024" max="65535" inputmode="numeric" value={s.listen_port ?? ""} placeholder={t("Random")} disabled={!!busy} onchange={(e) => setPort(e.currentTarget)} /></label>
     <label class="check"><input type="checkbox" checked={s.upnp} disabled={!!busy || !!s.proxy} onchange={(e) => apply("upnp", { upnp: e.currentTarget.checked })} /> {t("Open the port on my router automatically (UPnP)")}</label>
     <label class="check"><input type="checkbox" checked={s.dht} disabled={!!busy || !!s.proxy} onchange={(e) => apply("dht", { dht: e.currentTarget.checked })} /> {t("Find more peers through DHT")}</label>
     <small role="status">

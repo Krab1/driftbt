@@ -115,7 +115,10 @@
     newPath = (await api.pickFolder(newPath ?? ui.settings?.download_dir ?? null)) ?? newPath;
   }
 
+  let addingCategory = false;
   async function addCategory() {
+    // Enter again before the save returns would append the same category twice.
+    if (addingCategory) return;
     const name = newName.trim();
     const s = ui.settings;
     if (!s) return;
@@ -123,7 +126,10 @@
     if (s.categories.some((c) => c.name.toLowerCase() === name.toLowerCase())) return void (catError = tr("That category already exists."));
     catError = "";
     const added = { name, save_path: newPath };
-    await ui.saveSettings((c) => ({ categories: [...c.categories, added] }));
+    addingCategory = true;
+    const ok = await ui.saveSettings((c) => ({ categories: [...c.categories, added] }));
+    addingCategory = false;
+    if (!ok) return;
     newName = "";
     newPath = null;
   }
@@ -150,6 +156,8 @@
     </div>
 
     <div class="pane" id="spane" role="tabpanel" aria-labelledby="stab-{tab}">
+      <!-- A refused change redraws the inputs with what is in force. The other two panes do that themselves. -->
+      {#key tab === "network" || tab === "plugins" ? 0 : ui.settingsRev}
       {#if tab === "general"}
         <div class="field">
           <span>{tr("Download folder")}</span>
@@ -239,7 +247,7 @@
           </div>
           <small>{tr("Leave a field empty for no limit in that direction. The switch also lives in the status bar.")}</small>
         </div>
-        {#key ui.settingsRev}<SchedulePane />{/key}
+        <SchedulePane />
       {:else if tab === "queue"}
         <div class="field">
           <span>{tr("Download queue")}</span>
@@ -277,6 +285,7 @@
       {:else}
         <NetworkPane />
       {/if}
+      {/key}
     </div>
   {/if}
 

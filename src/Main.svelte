@@ -86,6 +86,11 @@
     };
   });
 
+  // A category that was deleted has no button left to switch its filter off.
+  $effect(() => {
+    if (torrents.category !== null && ui.settings && !ui.settings.categories.some((c) => c.name === torrents.category)) torrents.category = null;
+  });
+
   // Theme: "system" removes the attribute so the OS setting applies.
   $effect(() => {
     const theme = ui.settings?.theme ?? "system";

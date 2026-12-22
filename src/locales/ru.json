@@ -283,7 +283,6 @@
   "Working. It answered the sample search.": "Работает. Он ответил на пробный поиск.",
   "Working, though the sample search found nothing.": "Работает, но пробный поиск ничего не нашёл.",
   "It didn't answer.": "Нет ответа.",
-  "The test couldn't run.": "Не удалось выполнить проверку.",
   "{label} (leave empty to remove it)": "{label} (оставьте пустым, чтобы удалить)",
   "Download {name} {version}?\n\nDrift checks it against the signed plugin list before keeping it. It starts working after you restart Drift, and a new or updated plugin that asks for more access stays off until you turn it on again.": "Скачать {name} {version}?\n\nDrift сверяет его с подписанным списком плагинов, прежде чем оставить. Он начнёт работать после перезапуска Drift, а новый или обновлённый плагин, которому нужно больше доступа, остаётся выключенным, пока вы снова его не включите.",
   "{name} {version} is ready. Restart Drift to start using it.": "{name} {version} готов. Перезапустите Drift, чтобы начать им пользоваться.",
@@ -637,5 +636,9 @@
   "Nothing is waiting to run.": "Ничего не ожидает запуска.",
   "Width of {column}": "Ширина столбца {column}",
   "Drag to change the width. Double-click to reset it.": "Перетащите, чтобы изменить ширину. Двойной щелчок сбрасывает её.",
-  "Click to sort. Drag sideways to move the column (or Alt+←/→).": "Щёлкните, чтобы отсортировать. Перетащите в сторону, чтобы переместить столбец (или Alt+←/→)."
+  "Click to sort. Drag sideways to move the column (or Alt+←/→).": "Щёлкните, чтобы отсортировать. Перетащите в сторону, чтобы переместить столбец (или Alt+←/→).",
+  "Change default folder": "Изменить папку по умолчанию",
+  "Use a port from 1024 to 65535, or leave it empty.": "Укажите порт от 1024 до 65535 или оставьте поле пустым.",
+  "That is too large for the server to accept.": "Слишком большой объём: сервер не принимает.",
+  "Saving the settings is taking too long. Check that they were applied.": "Сохранение настроек занимает слишком много времени. Проверьте, применились ли они."
 }

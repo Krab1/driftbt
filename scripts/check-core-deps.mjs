@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 const banned = ["tauri", "axum", "wry", "tao"];
 const toml = readFileSync("crates/drift-core/Cargo.toml", "utf8");
-const bad = banned.filter((c) => new RegExp(`^${c}\b`, "m").test(toml));
+const bad = banned.filter((c) => new RegExp(`^${c}\\b`, "m").test(toml));
 let failed = false;
 if (bad.length) { console.error("drift-core depends on banned crates:", bad.join(", ")); failed = true; }
 

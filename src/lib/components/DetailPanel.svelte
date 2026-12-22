@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { toggle } from "../actions";
   import { N_, t as tr, td, tn } from "../i18n.svelte";
   import { api } from "../api";
   import { formatBytes, formatEta, formatSpeed, percent } from "../../format";
@@ -103,13 +104,7 @@
   }
 
   async function retry() {
-    if (!sel) return;
-    try {
-      await api.resume(sel.id);
-      await torrents.refresh();
-    } catch (e) {
-      ui.fail(e);
-    }
+    if (sel) await toggle(sel);
   }
 
   async function play(file: number | null = null) {

@@ -45,3 +45,27 @@ test("a refused save does not block the next one", async () => {
   await save({ theme: "light" });
   expect(state.stored.theme).toBe("light");
 });
+
+test("a save that never answers is reported and doesn't hold up the next one", async () => {
+  let hang = true;
+  const save = settingsSaver<{ n: number }>(
+    async () => ({ n: 0 }),
+    (patch) => (hang ? new Promise(() => {}) : Promise.resolve({ n: 0, ...patch })),
+    5,
+  );
+  const first = save({ n: 1 });
+  const refused = expect(first).rejects.toMatchObject({ code: "timeout" });
+  await refused;
+  hang = false;
+  await expect(save({ n: 2 })).resolves.toEqual({ n: 2 });
+});
+
+test("a save of the IP lists is given longer", async () => {
+  const save = settingsSaver<{ ip_filter?: number }>(
+    async () => ({}),
+    (patch) => new Promise((r) => setTimeout(() => r(patch), 20)),
+    5,
+    200,
+  );
+  await expect(save({ ip_filter: 1 })).resolves.toEqual({ ip_filter: 1 });
+});

@@ -3,7 +3,8 @@
   import { api } from "../api";
   import { torrents, type SortKey } from "../stores/torrents.svelte";
   import { ui, errorText } from "../stores/ui.svelte";
-  import { fromControl, toggleResumes } from "../listKeys";
+  import { toggle as toggleTorrent } from "../actions";
+  import { fromControl } from "../listKeys";
   import TorrentRow from "./TorrentRow.svelte";
   import Icon from "./Icon.svelte";
   import { COLUMNS, columns, type Column } from "../stores/columns.svelte";
@@ -140,15 +141,9 @@
   }
   let picking = $state(false);
 
-  async function toggle(id: string) {
+  function toggle(id: string) {
     const t = torrents.all.find((x) => x.id === id);
-    if (!t) return;
-    try {
-      await (toggleResumes(t.state) ? api.resume(id) : api.pause(id));
-      await torrents.refresh();
-    } catch (e) {
-      ui.fail(e);
-    }
+    if (t) void toggleTorrent(t);
   }
 
   function askRemove(id: string) {

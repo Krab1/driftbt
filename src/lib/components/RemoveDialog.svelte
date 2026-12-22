@@ -18,7 +18,11 @@
 
   let deleteFiles = $state(remembered());
 
+  let busy = $state(false);
+
   async function confirm() {
+    if (busy) return;
+    busy = true;
     try {
       localStorage.setItem(KEY, deleteFiles ? "1" : "0");
     } catch {
@@ -32,7 +36,8 @@
     } catch (e) {
       ui.fail(e);
     }
-    ui.removeTarget = null;
+    // Cancelled and reopened for another torrent meanwhile: that dialog stays.
+    if (ui.removeTarget?.id === target.id) ui.removeTarget = null;
   }
 </script>
 
@@ -41,7 +46,7 @@
   <label class="check"><input type="checkbox" bind:checked={deleteFiles} /> {t("Also delete downloaded files")}</label>
   {#snippet footer()}
     <button class="btn" onclick={() => (ui.removeTarget = null)}>{t("Cancel")}</button>
-    <button class="btn danger" onclick={confirm}>{t("Remove")}</button>
+    <button class="btn danger" disabled={busy} onclick={confirm}>{t("Remove")}</button>
   {/snippet}
 </Dialog>
 

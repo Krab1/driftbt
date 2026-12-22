@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { toggle as toggleTorrent } from "../actions";
   import { N_, t as tr, td } from "../i18n.svelte";
   import { api, type Priority, type QueueMove, type SimulatorState } from "../api";
   import { torrents } from "../stores/torrents.svelte";
@@ -49,13 +50,7 @@
 
   async function toggle() {
     close();
-    if (!t) return;
-    try {
-      await (t.state === "paused" ? api.resume(t.id) : api.pause(t.id));
-      await torrents.refresh();
-    } catch (e) {
-      ui.fail(e);
-    }
+    if (t) await toggleTorrent(t);
   }
 
   async function recheck() {

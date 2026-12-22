@@ -1,7 +1,7 @@
 import { api, type GuardStatus, type LimitsStatus, type Settings, type TorrentDetails } from "../api";
 import { chosenLanguage, setLanguage, t, td } from "../i18n.svelte";
 import { mergeLines } from "../drafts";
-import { settingsSaver, type Patch } from "../settingsSaver";
+import { settingsSaver, within, type Patch } from "../settingsSaver";
 
 function remembered<T extends string | number | boolean>(key: string, fallback: T): T {
   try {
@@ -157,7 +157,7 @@ class Ui {
     } catch (e) {
       this.toast(td((e as { message?: string }).message ?? t("Couldn't save your settings.")), "error");
       try {
-        this.settings = await api.getSettings();
+        this.settings = await within(api.getSettings());
       } catch {
         /* keep what we have */
       }

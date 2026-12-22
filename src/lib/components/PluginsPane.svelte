@@ -2,7 +2,7 @@
   import { N_, t, td } from "../i18n.svelte";
   import { onMount } from "svelte";
   import { api, type PluginField, type PluginInfo, type PluginOffer, type PluginRow, type PluginValue } from "../api";
-  import { ui } from "../stores/ui.svelte";
+  import { ui, errorText } from "../stores/ui.svelte";
 
   const s = $derived(ui.settings!);
   let list = $state<PluginInfo[]>([]);
@@ -90,7 +90,7 @@
       const r = await api.testSearchSource(id);
       tests[id] = r.outcome === "ok" ? { busy: false, ok: true, text: r.count > 0 ? t("Working. It answered the sample search.") : t("Working, though the sample search found nothing.") } : { busy: false, ok: false, text: r.message ? td(r.message) : t("It didn't answer.") };
     } catch (e) {
-      tests[id] = { busy: false, ok: false, text: e instanceof Error ? td(e.message) : t("The test couldn't run.") };
+      tests[id] = { busy: false, ok: false, text: errorText(e) };
     }
   }
 
@@ -165,13 +165,15 @@
 
   const net = (p: PluginInfo) => (p.permissions.net.includes("*") ? t("any website") : p.permissions.net.join(", "));
 
-  async function toggle(p: PluginInfo, on: boolean) {
+  async function toggle(p: PluginInfo, box: HTMLInputElement) {
+    const on = box.checked;
     // Permissions are shown before the first enable, not after.
     if (on) {
       const parts = [p.permissions.net.length ? t("connect to {what}", { what: net(p) }) : "", p.permissions.fs.length ? t("read or write {what}", { what: p.permissions.fs.join(", ") }) : ""].filter(Boolean);
       const what = parts.length ? parts.join(t(" and ")) : t("run on this computer");
       const ok = confirm(t("{name} {version} says it will {what}.\n\nPlugins run as their own programs and Drift can't restrict them. Only turn on plugins you trust.\n\nTurn it on?", { name: p.name, version: p.version, what }));
-      if (!ok) return void (await load());
+      // The box keeps the click unless it is put back: nothing it is bound to has changed.
+      if (!ok) return void (box.checked = false);
     }
     await ui.saveSettings((c) => {
       const rest = c.plugins.filter((x) => x !== p.id);
@@ -189,7 +191,7 @@
     </p>
     {#each list as p (p.id)}
       <div class="item">
-        <input type="checkbox" aria-label={t("Use {name}", { name: p.name })} checked={p.enabled} disabled={!!p.problem && !p.enabled} onchange={(e) => toggle(p, e.currentTarget.checked)} />
+        <input type="checkbox" aria-label={t("Use {name}", { name: p.name })} checked={p.enabled} disabled={!!p.problem && !p.enabled} onchange={(e) => toggle(p, e.currentTarget)} />
         <div class="meta">
           <div class="nm">{p.name} <small>{p.version}</small></div>
           {#if p.description}<span class="desc">{p.description}</span>{/if}

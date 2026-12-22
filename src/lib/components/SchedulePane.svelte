@@ -15,10 +15,16 @@
   const patch = (i: number, p: Partial<ScheduleSlot>) => edit(i, () => p);
   /** Sets the day to the opposite of what the button showed, so a second click before the redraw doesn't undo the first. */
   const flipDay = (i: number, day: number, shown: boolean) => edit(i, (s) => ({ days: hasDay(s.days, day) === shown ? toggleDay(s.days, day) : s.days }));
-  const remove = (i: number) => {
+  // Until a removal is saved the rows on screen are out of date, so the remove buttons are off: a click then
+  // could hit the wrong slot.
+  let removing = $state(false);
+  const remove = async (i: number) => {
+    if (removing) return;
+    removing = true;
     const count = schedule.slots.length;
-    // A second click before the redraw must not remove the next slot too.
-    save((c) => (c.slots.length === count ? { slots: c.slots.filter((_, j) => j !== i) } : {}));
+    // Another window may have removed one meanwhile: then this index means a different slot.
+    await save((c) => (c.slots.length === count ? { slots: c.slots.filter((_, j) => j !== i) } : {}));
+    removing = false;
   };
   const kib = (e: Event) => {
     const n = Math.floor(Number((e.currentTarget as HTMLInputElement).value));
@@ -43,7 +49,7 @@
       <label>{t("to")} <input type="time" value={toTime(s.to_min)} onchange={(e) => patch(i, { to_min: time(e, s.to_min) })} /></label>
       <label>{t("Down")} <input type="number" min="0" step="50" inputmode="numeric" value={s.down_kib || ""} placeholder={t("None")} onchange={(e) => patch(i, { down_kib: kib(e) })} /> {t("KiB/s")}</label>
       <label>{t("Up")} <input type="number" min="0" step="50" inputmode="numeric" value={s.up_kib || ""} placeholder={t("None")} onchange={(e) => patch(i, { up_kib: kib(e) })} /> {t("KiB/s")}</label>
-      <button class="btn ghost icon" aria-label={t("Remove slot {n}", { n: i + 1 })} onclick={() => remove(i)}><Icon name="x" size={14} /></button>
+      <button class="btn ghost icon" aria-label={t("Remove slot {n}", { n: i + 1 })} disabled={removing} onclick={() => remove(i)}><Icon name="x" size={14} /></button>
       <small class="sum">{describeSlot(s)}{s.from_min > s.to_min ? t(" — runs past midnight into the next day") : ""}</small>
     </div>
   {/each}

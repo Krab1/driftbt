@@ -273,7 +273,6 @@
   "Working. It answered the sample search.": "Funktioniert. Er hat die Probesuche beantwortet.",
   "Working, though the sample search found nothing.": "Funktioniert, aber die Probesuche fand nichts.",
   "It didn't answer.": "Keine Antwort.",
-  "The test couldn't run.": "Der Test konnte nicht laufen.",
   "{label} (leave empty to remove it)": "{label} (leer lassen zum Entfernen)",
   "Download {name} {version}?\n\nDrift checks it against the signed plugin list before keeping it. It starts working after you restart Drift, and a new or updated plugin that asks for more access stays off until you turn it on again.": "{name} {version} herunterladen?\n\nDrift prüft es gegen die signierte Plugin-Liste, bevor es behalten wird. Es arbeitet nach einem Neustart von Drift, und ein neues oder aktualisiertes Plugin, das mehr Zugriff verlangt, bleibt aus, bis du es wieder einschaltest.",
   "{name} {version} is ready. Restart Drift to start using it.": "{name} {version} ist bereit. Starte Drift neu, um es zu nutzen.",
@@ -623,5 +622,9 @@
   "Nothing is waiting to run.": "Es wartet nichts auf die Ausführung.",
   "Width of {column}": "Breite von {column}",
   "Drag to change the width. Double-click to reset it.": "Ziehen, um die Breite zu ändern. Doppelklick setzt sie zurück.",
-  "Click to sort. Drag sideways to move the column (or Alt+←/→).": "Klicken zum Sortieren. Zur Seite ziehen, um die Spalte zu verschieben (oder Alt+←/→)."
+  "Click to sort. Drag sideways to move the column (or Alt+←/→).": "Klicken zum Sortieren. Zur Seite ziehen, um die Spalte zu verschieben (oder Alt+←/→).",
+  "Change default folder": "Standardordner ändern",
+  "Use a port from 1024 to 65535, or leave it empty.": "Verwende einen Port von 1024 bis 65535 oder lass das Feld leer.",
+  "That is too large for the server to accept.": "Das ist zu groß, der Server nimmt es nicht an.",
+  "Saving the settings is taking too long. Check that they were applied.": "Das Speichern der Einstellungen dauert zu lange. Prüfe, ob sie übernommen wurden."
 }

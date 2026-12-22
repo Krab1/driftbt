@@ -278,7 +278,6 @@
   "Working. It answered the sample search.": "Funciona. Ha respondido a la búsqueda de prueba.",
   "Working, though the sample search found nothing.": "Funciona, aunque la búsqueda de prueba no encontró nada.",
   "It didn't answer.": "No ha respondido.",
-  "The test couldn't run.": "No se pudo ejecutar la prueba.",
   "{label} (leave empty to remove it)": "{label} (déjalo vacío para quitarlo)",
   "Download {name} {version}?\n\nDrift checks it against the signed plugin list before keeping it. It starts working after you restart Drift, and a new or updated plugin that asks for more access stays off until you turn it on again.": "¿Descargar {name} {version}?\n\nDrift lo comprueba con la lista firmada de plugins antes de conservarlo. Empieza a funcionar al reiniciar Drift, y un plugin nuevo o actualizado que pida más acceso queda desactivado hasta que lo vuelvas a activar.",
   "{name} {version} is ready. Restart Drift to start using it.": "{name} {version} está listo. Reinicia Drift para empezar a usarlo.",
@@ -630,5 +629,9 @@
   "Nothing is waiting to run.": "No hay nada pendiente.",
   "Width of {column}": "Ancho de {column}",
   "Drag to change the width. Double-click to reset it.": "Arrastra para cambiar el ancho. Doble clic para restablecerlo.",
-  "Click to sort. Drag sideways to move the column (or Alt+←/→).": "Haz clic para ordenar. Arrastra hacia un lado para mover la columna (o Alt+←/→)."
+  "Click to sort. Drag sideways to move the column (or Alt+←/→).": "Haz clic para ordenar. Arrastra hacia un lado para mover la columna (o Alt+←/→).",
+  "Change default folder": "Cambiar la carpeta predeterminada",
+  "Use a port from 1024 to 65535, or leave it empty.": "Usa un puerto entre 1024 y 65535, o déjalo vacío.",
+  "That is too large for the server to accept.": "Es demasiado grande para que el servidor lo acepte.",
+  "Saving the settings is taking too long. Check that they were applied.": "Guardar los ajustes está tardando demasiado. Comprueba que se hayan aplicado."
 }
