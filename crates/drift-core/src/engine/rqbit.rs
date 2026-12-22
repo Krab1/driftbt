@@ -39,11 +39,13 @@ pub struct RqbitConfig {
     pub proxy: Option<String>,
     /// Normalised IP filter list (`name:start-end` lines).
     pub blocklist_file: Option<PathBuf>,
+    /// Starts held (see `TorrentEngine::set_held`): the saved torrents come back paused.
+    pub held: bool,
 }
 
 impl Default for RqbitConfig {
     fn default() -> Self {
-        Self { output_dir: PathBuf::new(), listen: None, dht: true, upnp: false, persistence_dir: None, proxy: None, blocklist_file: None }
+        Self { output_dir: PathBuf::new(), listen: None, dht: true, upnp: false, persistence_dir: None, proxy: None, blocklist_file: None, held: false }
     }
 }
 
@@ -78,6 +80,7 @@ pub struct RqbitEngine {
     geo: crate::geoip::GeoIp,
     /// What was in the IP list the session loaded. The list keeps its file name when it changes, and is only read at start.
     filter: Mutex<Option<[u8; 32]>>,
+    held: tokio::sync::watch::Sender<bool>,
 }
 
 /// `None` without a list, or when it can't be read right now.
@@ -1269,6 +1272,16 @@ fn session_options(cfg: &RqbitConfig) -> SessionOptions {
         opts.persistence = Some(SessionPersistenceConfig::Json { folder: Some(dir.clone()) });
         opts.fastresume = true;
     }
+    let held = cfg.held;
+    opts.on_restore = Some(Arc::new(move |torrent, opts| {
+        opts.paused |= held;
+        if held && matches!(torrent, AddTorrent::Url(_)) {
+            // Its .torrent file is gone, so librqbit would ask the network for it, paused or not.
+            eprintln!("a saved torrent without its .torrent file is left out until the next start without the VPN guard's hold");
+            return false;
+        }
+        true
+    }));
     opts
 }
 
@@ -1301,13 +1314,13 @@ fn parse_hash(hash: &str) -> Result<librqbit::dht::Id20> {
 
 /// Adds a torrent back with its files in `folder`; what is there is checked.
 #[cfg_attr(not(windows), allow(unused_variables))]
-async fn add_back(session: &Arc<Session>, link: &Link, s: &Saved, folder: &Path, tries: u32) -> Result<()> {
+async fn add_back(session: &Arc<Session>, link: &Link, s: &Saved, folder: &Path, tries: u32, held: bool) -> Result<()> {
     let bytes = base64::prelude::BASE64_STANDARD.decode(&s.torrent).map_err(backend)?;
     #[cfg(windows)]
     link.known(&parse_hash(&s.hash)?);
     let make = || {
         let opts = AddTorrentOptions {
-            paused: s.paused,
+            paused: s.paused || held,
             overwrite: true,
             only_files: s.only_files.clone(),
             output_folder: Some(folder.to_string_lossy().into_owned()),
@@ -1326,7 +1339,7 @@ async fn add_back(session: &Arc<Session>, link: &Link, s: &Saved, folder: &Path,
 /// Second half of finishing moves (the first is `Move::unfinished`): each torrent is in the session, at the folder its
 /// files are in. If something is still left to do, says how long to wait before that.
 #[cfg_attr(not(windows), allow(unused_variables))]
-async fn finish_moves(session: &Arc<Session>, link: &Link, (moves, locked): (Vec<Found>, bool), tries: u32) -> Option<Duration> {
+async fn finish_moves(session: &Arc<Session>, link: &Link, (moves, locked): (Vec<Found>, bool), tries: u32, held: bool) -> Option<Duration> {
     let now = Some(Duration::ZERO);
     let mut left = if locked { now } else { None };
     for (file, mv, settled) in moves {
@@ -1357,7 +1370,7 @@ async fn finish_moves(session: &Arc<Session>, link: &Link, (moves, locked): (Vec
             left = now;
             continue;
         };
-        match add_back(session, link, &mv.torrent, mv.folder(), tries).await {
+        match add_back(session, link, &mv.torrent, mv.folder(), tries, held).await {
             Ok(()) => left = sooner(left, mv.torrent_is_back(&file, settled)),
             Err(e) => {
                 eprintln!("couldn't add {} back after its move: {e}", mv.torrent.hash);
@@ -1410,7 +1423,7 @@ async fn build_session(cfg: &RqbitConfig, may_finish: bool) -> Result<(Arc<Sessi
     {
         link.set(&session);
     }
-    let unfinished = finish_moves(&session, &link, moves, ADD_TRIES).await;
+    let unfinished = finish_moves(&session, &link, moves, ADD_TRIES, cfg.held).await;
     Ok((session, link, unfinished))
 }
 
@@ -1420,6 +1433,7 @@ impl RqbitEngine {
         let filter = filter_print(&cfg);
         let (session, link, unfinished) = build_session(&cfg, true).await?;
         Ok(Self {
+            held: tokio::sync::watch::Sender::new(cfg.held),
             filter: Mutex::new(filter),
             session: RwLock::new(session),
             link: Mutex::new(link),
@@ -1436,6 +1450,12 @@ impl RqbitEngine {
     /// A list-only add: what the torrent holds, plus the torrent itself and the peers that answered.
     async fn look(&self, source: AddSource, limit: Duration) -> Result<(TorrentPreview, Vec<u8>, Vec<SocketAddr>)> {
         validate(&source)?;
+        let mut held = self.held.subscribe();
+        // A file is only read, which the guard has nothing against.
+        let network = !matches!(source, AddSource::FileBytes(_));
+        if network && *held.borrow() {
+            return Err(EngineError::Blocked);
+        }
         let opts = AddTorrentOptions { list_only: true, ..Default::default() };
         let mut session = self.session();
         if session.cancellation_token().is_cancelled() {
@@ -1449,6 +1469,7 @@ impl RqbitEngine {
         let resp = tokio::select! {
             biased;
             r = tokio::time::timeout(limit, fut) => r.map_err(|_| EngineError::Timeout)?.map_err(backend)?,
+            _ = held.wait_for(|h| *h), if network => return Err(EngineError::Blocked),
             _ = session.cancellation_token().cancelled() => return Err(EngineError::Timeout),
         };
         let AddTorrentResponse::ListOnly(l) = resp else {
@@ -1548,7 +1569,7 @@ impl RqbitEngine {
         let Ok((_no_other, found, took)) = done else { return };
         // Files that aren't done yet can mean reading the same big ones again: not all the time.
         let pause = if found.0.iter().all(|(_, _, s)| matches!(s, Ok(Settled::Done))) { Duration::ZERO } else { took * 10 };
-        let left = finish_moves(&self.session(), &self.link(), found, 1).await;
+        let left = finish_moves(&self.session(), &self.link(), found, 1, self.held()).await;
         *self.unfinished.lock().unwrap() = left.map(|wait| Instant::now() + wait.max(pause));
     }
 
@@ -1727,7 +1748,7 @@ impl TorrentEngine for RqbitEngine {
         }
         let make = || {
             let opts = AddTorrentOptions {
-                paused: req.paused,
+                paused: req.paused || self.held(),
                 only_files: only_files.clone(),
                 output_folder: Some(output_folder.to_string_lossy().into_owned()),
                 initial_peers: (!peers.is_empty()).then(|| peers.clone()),
@@ -1926,7 +1947,7 @@ impl TorrentEngine for RqbitEngine {
             // Some files are still on the other side. `list` keeps trying to bring them back, and then the torrent.
             self.finish_later(Duration::ZERO);
         } else {
-            match (add_back(&session, &link, &mv.torrent, mv.folder(), ADD_TRIES).await, &file) {
+            match (add_back(&session, &link, &mv.torrent, mv.folder(), ADD_TRIES, self.held()).await, &file) {
                 (Ok(()), Some(f)) => {
                     if let Some(wait) = mv.torrent_is_back(f, *result.as_ref().unwrap_or(&Settled::Done)) {
                         self.finish_later(wait);
@@ -1994,7 +2015,7 @@ impl TorrentEngine for RqbitEngine {
     async fn set_network(&self, n: NetworkConfig) -> Result<()> {
         let _alone = self.rebuild.write().await;
         let no_move = self.moves.try_lock();
-        let old_cfg = self.cfg.lock().unwrap().clone();
+        let old_cfg = RqbitConfig { held: self.held(), ..self.cfg.lock().unwrap().clone() };
         let mut new_cfg = old_cfg.clone();
         new_cfg.listen = n.listen_port.map(|p| SocketAddr::from((Ipv6Addr::UNSPECIFIED, p)));
         new_cfg.dht = n.dht;
@@ -2039,6 +2060,14 @@ impl TorrentEngine for RqbitEngine {
 
     async fn network_status(&self) -> Result<NetworkStatus> {
         Ok(NetworkStatus { listen_port: self.session().listen_addr().map(|a| a.port()) })
+    }
+
+    fn set_held(&self, held: bool) {
+        self.held.send_if_modified(|h| std::mem::replace(h, held) != held);
+    }
+
+    fn held(&self) -> bool {
+        *self.held.borrow()
     }
 }
 
@@ -3730,6 +3759,58 @@ mod tests {
         (req.output_dir, req.patience) = (Some(root.clone()), Duration::from_secs(1));
         assert!(matches!(engine.add(req).await, Err(EngineError::Timeout)));
         assert!(engine.list().await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What the VPN guard asks for while the VPN is down, from the first moment of a start on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_engine_runs_nothing_and_looks_nothing_up() {
+        let root = scratch("held-start");
+        let (cfg, engine, id) = saved_album(&root).await;
+        // One that is being looked up when the hold begins ends.
+        let direct = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine = Arc::new(engine);
+        let address = |port: u16| AddSource::Url(format!("http://127.0.0.1:{port}/x.torrent"));
+        let port = direct.local_addr().unwrap().port();
+        let running = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.add(AddRequest::new(address(port))).await }
+        });
+        let _kept = tokio::time::timeout(Duration::from_secs(10), direct.accept()).await.unwrap().unwrap();
+        engine.set_held(true);
+        let r = tokio::time::timeout(Duration::from_secs(5), running).await.expect("the lookup goes on").unwrap();
+        assert!(matches!(r, Err(EngineError::Blocked)), "{r:?}");
+        engine.shutdown().await;
+        drop(engine);
+
+        let engine = RqbitEngine::new(RqbitConfig { held: true, ..cfg }).await.unwrap();
+        for _ in 0..20 {
+            assert_eq!(engine.list().await.unwrap().iter().map(|t| t.state).collect::<Vec<_>>(), [TorrentState::Paused]);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(matches!(engine.inspect(AddSource::Magnet("7".repeat(40))).await, Err(EngineError::Blocked)));
+        assert!(matches!(engine.add(AddRequest::new(address(port))).await, Err(EngineError::Blocked)));
+        assert!(tokio::time::timeout(Duration::from_millis(300), direct.accept()).await.is_err(), "the address was asked");
+
+        // A file needs no network: it is added, but waits too.
+        let s = seeder(&root, None).await;
+        let b = download_from(&engine, &s).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        // Nor does a new session let anything go.
+        let list = root.join("list.txt");
+        std::fs::write(&list, "x:9.9.9.0-9.9.9.255\n").unwrap();
+        let before = engine.session();
+        engine.set_network(NetworkConfig { dht: false, blocklist_file: Some(list), ..Default::default() }).await.unwrap();
+        assert!(!Arc::ptr_eq(&before, &engine.session()));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let states: Vec<_> = engine.list().await.unwrap().iter().map(|t| t.state).collect();
+        assert_eq!(states, [TorrentState::Paused; 2]);
+
+        engine.set_held(false);
+        engine.resume(&id).await.unwrap();
+        assert_eq!(state_after(&engine, &id, 30).await.0, TorrentState::Seeding);
+        assert!(engine.list().await.unwrap().iter().any(|t| t.id == b && t.state == TorrentState::Paused));
+        engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 

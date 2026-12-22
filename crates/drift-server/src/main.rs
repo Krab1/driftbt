@@ -122,6 +122,8 @@ async fn run() -> Result<(), String> {
             persistence_dir: Some(data_dir.join("session")),
             proxy: net_cfg.proxy,
             blocklist_file: net_cfg.blocklist_file,
+            // Before anything can connect: the guard's own loop starts only later.
+            held: drift_core::guard::holds_at_start(&settings.vpn_guard),
         })
         .await
         .map_err(|e| format!("couldn't start the torrent engine: {e}"))?,

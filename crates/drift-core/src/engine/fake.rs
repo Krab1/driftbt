@@ -19,6 +19,7 @@ pub struct FakeEngine {
     time_out_adds: std::sync::atomic::AtomicUsize,
     /// Test hook: while set, `relocate` waits (a long copy).
     hold_moves: std::sync::atomic::AtomicBool,
+    held: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -242,6 +243,15 @@ fn parse_hash(s: &str) -> Option<String> {
     (h.len() == 40 && h.chars().all(|c| c.is_ascii_hexdigit())).then(|| h.to_lowercase())
 }
 
+/// The text with the hash in it, and whether finding the torrent takes the network. An address ends in `btih:<hash>` (what
+/// is found there); a .torrent file is just that text.
+fn source_text(s: &AddSource) -> (String, bool) {
+    match s {
+        AddSource::Magnet(m) | AddSource::Url(m) => (m.clone(), true),
+        AddSource::FileBytes(b) => (String::from_utf8_lossy(b).into_owned(), false),
+    }
+}
+
 #[async_trait]
 impl TorrentEngine for FakeEngine {
     async fn add(&self, req: AddRequest) -> Result<TorrentId> {
@@ -255,18 +265,18 @@ impl TorrentEngine for FakeEngine {
         if self.time_out_adds.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
             return Err(EngineError::Timeout);
         }
-        // An address works too when it ends in `btih:<hash>`: what is found there.
-        let (AddSource::Magnet(m) | AddSource::Url(m)) = &req.source else {
-            return Err(EngineError::InvalidInput("fake engine only accepts magnets".into()));
-        };
-        let hash = parse_hash(m).ok_or_else(|| EngineError::InvalidInput("bad magnet".into()))?;
+        let (m, network) = source_text(&req.source);
+        if network && self.held() {
+            return Err(EngineError::Blocked);
+        }
+        let hash = parse_hash(&m).ok_or_else(|| EngineError::InvalidInput("bad magnet".into()))?;
         let id = TorrentId(hash.clone());
         let mut g = self.inner.lock().unwrap();
         g.torrents.entry(id.clone()).or_insert_with(|| Entry {
             stats: TorrentStats {
                 id: id.clone(),
                 name: format!("fake-{}", &hash[..8]),
-                state: if req.paused { TorrentState::Paused } else { TorrentState::Downloading },
+                state: if req.paused || self.held() { TorrentState::Paused } else { TorrentState::Downloading },
                 error: None,
                 error_detail: None,
                 total_bytes: FAKE_TOTAL,
@@ -323,9 +333,10 @@ impl TorrentEngine for FakeEngine {
     }
 
     async fn inspect(&self, source: AddSource) -> Result<TorrentPreview> {
-        let AddSource::Magnet(m) = source else {
-            return Err(EngineError::InvalidInput("fake engine only accepts magnets".into()));
-        };
+        let (m, network) = source_text(&source);
+        if network && self.held() {
+            return Err(EngineError::Blocked);
+        }
         let hash = parse_hash(&m).ok_or_else(|| EngineError::InvalidInput("bad magnet".into()))?;
         Ok(TorrentPreview {
             id: TorrentId(hash.clone()),
@@ -417,6 +428,14 @@ impl TorrentEngine for FakeEngine {
     async fn network_status(&self) -> Result<NetworkStatus> {
         let n = self.inner.lock().unwrap().network.clone();
         Ok(NetworkStatus { listen_port: n.proxy.is_none().then(|| n.listen_port.unwrap_or(51413)) })
+    }
+
+    fn set_held(&self, held: bool) {
+        self.held.store(held, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn held(&self) -> bool {
+        self.held.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

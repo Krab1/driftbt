@@ -424,6 +424,9 @@ impl Default for DhtSessionConfig {
     }
 }
 
+/// DRIFT PATCH: see SessionOptions::on_restore.
+pub type OnRestore = Arc<dyn Fn(&AddTorrent<'static>, &mut AddTorrentOptions) -> bool + Send + Sync>;
+
 pub struct SessionOptions {
     /// DHT configuration. Set to None to disable DHT entirely.
     /// Defaults to DHT enabled with persistence.
@@ -438,6 +441,10 @@ pub struct SessionOptions {
 
     /// DRIFT PATCH (see vendor/README.md): use only http(s) trackers. UDP can't go through the SOCKS proxy.
     pub disable_udp_trackers: bool,
+
+    /// DRIFT PATCH (see vendor/README.md): asked about every torrent of the saved list before it is added back. It may
+    /// change how (paused, say); `false` leaves the torrent out of this session, but in the list.
+    pub on_restore: Option<OnRestore>,
 
     /// Enable fastresume, to restore state quickly after restart.
     pub fastresume: bool,
@@ -500,6 +507,7 @@ impl Default for SessionOptions {
             bind_device_name: None,
             disable_trackers: false,
             disable_udp_trackers: false,
+            on_restore: None,
             fastresume: false,
             persistence: None,
             peer_id: None,
@@ -875,6 +883,7 @@ impl Session {
             if let Some(persistence) = session.persistence.as_ref() {
                 info!("will use {persistence:?} for session persistence");
 
+                let on_restore = opts.on_restore.take();
                 let mut ps = persistence.stream_all().await?;
                 let mut added_all = false;
                 let mut futs = FuturesUnordered::new();
@@ -896,6 +905,10 @@ impl Session {
                                     let (id, st) = st?;
                                     let span = add_torrent_span(st.info_hash());
                                     let (add_torrent, mut opts) = st.into_add_torrent()?;
+                                    // DRIFT PATCH
+                                    if on_restore.as_ref().is_some_and(|f| !f(&add_torrent, &mut opts)) {
+                                        continue;
+                                    }
                                     opts.preferred_id = Some(id);
                                     let fut = session.add_torrent(add_torrent, Some(opts));
                                     let fut = fut.instrument(span);

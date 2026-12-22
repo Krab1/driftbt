@@ -241,8 +241,11 @@ impl Manager {
 
     pub fn with_clock(engine: Arc<dyn TorrentEngine>, store: Arc<dyn MetaStore>, settings: SharedSettings, clock: Clock) -> Self {
         let lib = store.load();
+        // Told apart from "nothing ran yet": the engine may have been started held, and torrents the guard paused in an
+        // earlier run are still its own to resume. The first check decides.
+        let guard = Guard::carried_over(engine.held(), lib.iter().filter(|(_, m)| m.guard_paused).map(|(id, _)| id.clone()).collect());
         let state = State { lib, applied_limits: None, queued: HashSet::new(), last_tick: None, last_save: Instant::now(), dirty: false, was_incomplete: HashSet::new(), pending_moves: Vec::new(), move_notes: Default::default(), finished: Vec::new(), adding: HashMap::new(), audited: HashSet::new(), limit_failed: HashSet::new(), shares: Default::default() };
-        Self { engine, store, settings, clock, guard: Mutex::new(Guard::default()), state: Mutex::new(state), mover: Default::default() }
+        Self { engine, store, settings, clock, guard: Mutex::new(guard), state: Mutex::new(state), mover: Default::default() }
     }
 
     fn guard_tripped(&self) -> bool {
@@ -268,14 +271,19 @@ impl Manager {
         Ok(())
     }
 
-    /// Torrents doing network work right now.
-    async fn running_ids(&self) -> Result<Vec<TorrentId>> {
-        Ok(self
-            .engine
-            .list()
-            .await?
+    /// Torrents doing network work right now, or that would if nothing held them: waiting in the queue, or restored paused
+    /// because the engine was started held.
+    async fn guarded_ids(&self) -> Result<Vec<TorrentId>> {
+        let list = self.engine.list().await?;
+        let st = self.state.lock().unwrap();
+        let stopped = |id: &TorrentId| st.lib.get(id).is_some_and(|m| m.user_paused || m.goal_reached || m.files_missing);
+        Ok(list
             .into_iter()
-            .filter(|t| matches!(t.state, TorrentState::Downloading | TorrentState::Seeding | TorrentState::Checking))
+            .filter(|t| match t.state {
+                TorrentState::Downloading | TorrentState::Seeding | TorrentState::Checking => true,
+                TorrentState::Paused => !stopped(&t.id),
+                _ => false,
+            })
             .map(|t| t.id)
             .collect())
     }
@@ -285,10 +293,27 @@ impl Manager {
     pub async fn guard_check(&self, adapters: &[Adapter]) -> Result<GuardStatus> {
         let cfg = self.settings.lock().unwrap().vpn_guard.clone();
         let v = guard::verdict(&cfg, adapters);
-        let running = if v == Verdict::Unprotected { self.running_ids().await? } else { Vec::new() };
+        let hold = v == Verdict::Unprotected;
+        // First of all: from here on nothing new starts, and lookups end.
+        self.engine.set_held(hold);
+        let running = if hold { self.guarded_ids().await? } else { Vec::new() };
+        let was_tripped = self.guard_tripped();
         let action = self.guard.lock().unwrap().step(v, cfg.auto_resume, &running);
+        if !action.pause.is_empty() {
+            // Written down, so they run again even if the app is closed before the VPN is back.
+            let mut st = self.state.lock().unwrap();
+            for id in &action.pause {
+                meta_mut(&mut st.lib, id).guard_paused = true;
+            }
+            self.save(&mut st);
+        }
         let _ = self.pause_many(&action.pause).await;
         let _ = self.resume_many(&action.resume).await;
+        if was_tripped && !hold {
+            let mut st = self.state.lock().unwrap();
+            st.lib.values_mut().for_each(|m| m.guard_paused = false);
+            self.save(&mut st);
+        }
         Ok(GuardStatus { state: v, paused: self.guard.lock().unwrap().paused_count() })
     }
 
@@ -449,6 +474,8 @@ impl Manager {
                         }
                         tokio::time::sleep(LOOKUP_PAUSE).await;
                     }
+                    // The VPN guard holds: nobody is asked until the VPN is back.
+                    Err(EngineError::Blocked) => tokio::time::sleep(LOOKUP_PAUSE).await,
                     Err(e) => {
                         let e = crate::errors::ApiError::from(e);
                         if let Some(a) = me.state.lock().unwrap().adding.get_mut(&k) {
@@ -1031,6 +1058,7 @@ impl Manager {
             (u64::from(s.min_seed_minutes) * 60, s.move_on_complete.is_some(), s.default_goal, s.max_active_downloads as usize)
         };
 
+        let held = self.guard_tripped();
         let (plan, goal_stopped) = {
             let mut st = self.state.lock().unwrap();
             let now = Instant::now();
@@ -1043,10 +1071,11 @@ impl Manager {
             let mut items = Vec::with_capacity(list.len());
             for t in &list {
                 if !st.lib.contains_key(&t.id) {
-                    // A torrent we've never seen that is already paused was paused by its owner; keep it that way.
+                    // A torrent we've never seen that is already paused was paused by its owner (unless the VPN guard holds
+                    // everything); keep it that way.
                     let position = next_position(&st.lib);
                     let finished_at = complete(t).then(now_secs);
-                    let meta = TorrentMeta { position, added_at: now_secs(), user_paused: t.state == TorrentState::Paused, finished_at, ..Default::default() };
+                    let meta = TorrentMeta { position, added_at: now_secs(), user_paused: t.state == TorrentState::Paused && !held, finished_at, ..Default::default() };
                     st.lib.insert(t.id.clone(), meta);
                     structural = true;
                 }
@@ -1838,7 +1867,8 @@ mod tests {
         assert_eq!(states(&m.tick().await.unwrap()), [(1, Paused), (2, Paused), (3, Paused)]);
 
         // while held: a new torrent starts paused, resume is refused, and the queue doesn't leak anything out
-        m.add(mag(4), None, vec![]).await.unwrap();
+        assert!(matches!(m.add(mag(9), None, vec![]).await, Err(EngineError::Blocked)), "a magnet is not looked up");
+        m.add(torrent_file(4), None, vec![]).await.unwrap();
         assert!(matches!(m.resume(&id(1)).await, Err(EngineError::Blocked)));
         assert!(matches!(m.prioritize(&id(1)).await, Err(EngineError::Blocked)));
         let v = m.tick().await.unwrap();
@@ -1850,6 +1880,99 @@ mod tests {
         let v = m.tick().await.unwrap();
         assert_eq!(states(&v)[..2], [(1, Downloading), (2, Downloading)]);
         assert_eq!(states(&v)[2], (3, Paused));
+    }
+
+    /// A .torrent file, for which nobody has to be asked.
+    fn torrent_file(n: u32) -> AddRequest {
+        AddRequest::new(AddSource::FileBytes(format!("{n:040x}").into_bytes()))
+    }
+
+    /// The app starts while the VPN is down, twice in a row; then the VPN comes back.
+    #[tokio::test]
+    async fn torrents_held_since_the_start_run_again_when_the_vpn_is_back() {
+        use TorrentState::*;
+        for auto_resume in [true, false] {
+            let engine = Arc::new(FakeEngine::new());
+            let store: Arc<dyn MetaStore> = Arc::new(MemoryMetaStore::default());
+            let start = || {
+                let m = restarted(&engine, &store);
+                m.settings.lock().unwrap().vpn_guard = guard::VpnGuard { enabled: true, adapter: Some("proton".into()), auto_resume };
+                m
+            };
+            let m = start();
+            for n in 1..=4 {
+                m.add(mag(n), None, vec![]).await.unwrap();
+            }
+            engine.advance(&id(1), 1 << 30); // seeding
+            engine.advance(&id(4), 1 << 30);
+            m.tick().await.unwrap();
+            m.pause(&id(3)).await.unwrap(); // by the user, like the finished one
+            m.pause(&id(4)).await.unwrap();
+
+            for _ in 0..2 {
+                // What the engine does when it is started held.
+                engine.set_held(true);
+                for n in 1..=2 {
+                    engine.force_state(&id(n), Paused);
+                }
+                let m = start();
+                m.tick().await.unwrap();
+                assert_eq!(engine.list().await.unwrap().iter().filter(|t| t.state != Paused).count(), 0, "nothing runs before the first check either");
+                let s = m.guard_check(&vpn("ProtonVPN", false)).await.unwrap();
+                assert_eq!((s.state, s.paused), (Verdict::Unprotected, 2));
+            }
+            let m = start();
+            m.guard_check(&vpn("ProtonVPN", true)).await.unwrap();
+            assert!(!engine.held());
+            let v = states(&m.tick().await.unwrap());
+            let want = if auto_resume { [(1, Seeding), (2, Downloading), (3, Paused), (4, Paused)] } else { [(1, Paused), (2, Paused), (3, Paused), (4, Paused)] };
+            assert_eq!(v, want);
+        }
+    }
+
+    #[tokio::test]
+    async fn torrents_the_guard_paused_run_again_after_a_restart_with_the_vpn_up() {
+        use TorrentState::*;
+        let engine = Arc::new(FakeEngine::new());
+        let store: Arc<dyn MetaStore> = Arc::new(MemoryMetaStore::default());
+        let start = || {
+            let m = restarted(&engine, &store);
+            m.settings.lock().unwrap().vpn_guard = guard::VpnGuard { enabled: true, adapter: Some("proton".into()), auto_resume: true };
+            m
+        };
+        let m = start();
+        m.add(mag(1), None, vec![]).await.unwrap();
+        m.guard_check(&vpn("ProtonVPN", false)).await.unwrap();
+        assert_eq!(states(&m.tick().await.unwrap()), [(1, Paused)]);
+        engine.set_held(false); // a new engine, started with the VPN up
+        let m = start();
+        m.guard_check(&vpn("ProtonVPN", true)).await.unwrap();
+        assert_eq!(states(&m.tick().await.unwrap()), [(1, Downloading)]);
+        // Said once: a pause by the user afterwards stays.
+        m.pause(&id(1)).await.unwrap();
+        let m = start();
+        m.guard_check(&vpn("ProtonVPN", true)).await.unwrap();
+        assert_eq!(states(&m.tick().await.unwrap()), [(1, Paused)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_magnet_added_while_held_is_fetched_when_the_vpn_is_back() {
+        let (_, m) = guarded("proton");
+        let m = Arc::new(m);
+        m.guard_check(&vpn("ProtonVPN", false)).await.unwrap();
+        m.add_later(mag(1), None, vec![]).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let v = m.snapshot().await.unwrap();
+        assert_eq!((v[0].stats.state, v[0].stats.error.clone()), (TorrentState::Checking, None), "it waits, it did not fail");
+        m.guard_check(&vpn("ProtonVPN", true)).await.unwrap();
+        let mm = m.clone();
+        for _ in 0..100 {
+            if mm.state.lock().unwrap().adding.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(states(&m.tick().await.unwrap()), [(1, TorrentState::Downloading)]);
     }
 
     #[tokio::test]

@@ -242,6 +242,8 @@ fn main() {
                         persistence_dir: Some(data_dir.join("session")),
                         proxy: net.proxy,
                         blocklist_file: net.blocklist_file,
+                        // Before anything can connect: the guard's own loop starts only later.
+                        held: drift_core::guard::holds_at_start(&settings.vpn_guard),
                     }))
                     .map_err(|e| format!("couldn't start the torrent engine: {e}"))?;
                     let real = Arc::new(real);

@@ -19,6 +19,8 @@ pub struct TorrentMeta {
     pub position: u64,
     /// Paused by the user on purpose: the queue never resumes it.
     pub user_paused: bool,
+    /// Paused by the VPN guard, which resumes it when the VPN is back, also after a restart.
+    pub guard_paused: bool,
     /// Overrides the global seeding goal when set.
     pub goal: Option<Goal>,
     /// The goal already fired once; resuming the torrent afterwards is respected.

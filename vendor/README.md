@@ -20,6 +20,8 @@
   UDP would go around the proxy; upstream's `disable_trackers` drops the http(s) ones too, which do use the proxy.
 - `session.json` and a new torrent's `.torrent` file are flushed to the disk (`session_persistence/json.rs`), the list before
   it is renamed over the old one: after a power cut upstream can leave an empty list, which stops the next start.
+- `SessionOptions::on_restore` (`session.rs`): Drift is asked about every saved torrent before it is added back, to restore it
+  paused while the VPN guard holds everything. Upstream starts what was running before anybody can say otherwise.
 
 Wired in with `[patch.crates-io]` in the root Cargo.toml.
 

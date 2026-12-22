@@ -51,6 +51,12 @@ pub fn verdict(cfg: &VpnGuard, adapters: &[Adapter]) -> Verdict {
     }
 }
 
+/// Whether the engine must be started held: the guard is on and the VPN isn't there. Looks at the adapters, which can take a
+/// moment.
+pub fn holds_at_start(cfg: &VpnGuard) -> bool {
+    cfg.enabled && verdict(cfg, &adapters()) == Verdict::Unprotected
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Action {
     pub pause: Vec<TorrentId>,
@@ -65,6 +71,11 @@ pub struct Guard {
 }
 
 impl Guard {
+    /// How the app starts: with an engine that is held already, or with torrents the guard paused in an earlier run.
+    pub fn carried_over(held: bool, paused_by_guard: Vec<TorrentId>) -> Self {
+        Self { tripped: held || !paused_by_guard.is_empty(), paused_by_guard }
+    }
+
     pub fn tripped(&self) -> bool {
         self.tripped
     }

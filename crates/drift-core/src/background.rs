@@ -96,19 +96,20 @@ pub async fn postprocess(manager: Arc<Manager>, plugins: Arc<Host>, settings: Sh
     }
 }
 
-/// Every 2 s while enabled, so a dropped VPN adapter is noticed quickly. `on_change` fires when the status changes.
+/// At once, then every 2 s while enabled, so a dropped VPN adapter is noticed quickly. `on_change` fires when the status changes.
 pub async fn vpn_guard(manager: Arc<Manager>, settings: SharedSettings, on_change: impl Fn(&GuardStatus) + Send) {
     let mut last: Option<GuardStatus> = None;
     loop {
-        tokio::time::sleep(Duration::from_secs(2)).await;
         let enabled = settings.lock().unwrap().vpn_guard.enabled;
         // Adapter enumeration blocks briefly, so keep it off the async threads.
         let list = if enabled { tokio::task::spawn_blocking(adapters).await.unwrap_or_default() } else { Vec::new() };
-        let Ok(status) = manager.guard_check(&list).await else { continue };
-        if last.as_ref() != Some(&status) {
-            on_change(&status);
-            last = Some(status);
+        if let Ok(status) = manager.guard_check(&list).await {
+            if last.as_ref() != Some(&status) {
+                on_change(&status);
+                last = Some(status);
+            }
         }
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
@@ -127,5 +128,28 @@ pub async fn ip_filter_refresh(net: Arc<NetControl>, settings: SharedSettings) {
             }
         }
         tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::fake::FakeEngine;
+    use crate::guard::{Verdict, VpnGuard};
+    use crate::library::MemoryMetaStore;
+    use crate::settings::Settings;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_guard_checks_at_once_when_the_app_starts() {
+        // No adapter is chosen, which counts as unprotected on every computer.
+        let settings: SharedSettings = Arc::new(std::sync::Mutex::new(Settings { vpn_guard: VpnGuard { enabled: true, ..Default::default() }, ..Default::default() }));
+        let manager = Arc::new(Manager::new(Arc::new(FakeEngine::new()), Arc::new(MemoryMetaStore::default()), settings.clone()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let guard = tokio::spawn(vpn_guard(manager, settings, move |s| {
+            let _ = tx.send(s.state);
+        }));
+        let first = tokio::time::timeout(Duration::from_millis(1500), rx.recv()).await.expect("it slept first");
+        assert_eq!(first, Some(Verdict::Unprotected));
+        guard.abort();
     }
 }
