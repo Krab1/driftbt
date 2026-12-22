@@ -6,21 +6,27 @@ use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Default)]
 pub struct OffLimits {
-    folders: Vec<PathBuf>,
-    /// Inside the data folder, but meant for downloads (the default folder of the headless server).
-    downloads: Option<PathBuf>,
+    /// No exceptions in these.
+    closed: Vec<PathBuf>,
+    data: Option<PathBuf>,
+    /// Inside the data folder, but for downloads: the default folder of the headless server, and the save folders that were
+    /// already set when the program started.
+    open: Vec<PathBuf>,
 }
 
 /// Volume and number of a folder.
 type Id = (u64, u64);
 
 impl OffLimits {
-    /// `bundled`: where the plugins that come with the program are, if anywhere.
-    pub fn new(data_dir: &Path, bundled: Option<&Path>) -> Self {
-        let mut folders = vec![data_dir.to_path_buf()];
-        folders.extend(bundled.map(Path::to_path_buf));
-        folders.extend(startup_folders());
-        Self { folders, downloads: Some(data_dir.join("downloads")) }
+    /// `bundled`: where the plugins that come with the program are, if anywhere. `in_use`: the save folders in the settings at
+    /// start. One in the data folder may still be used, unless it is, or holds, the data folder itself.
+    pub fn new<'a>(data_dir: &Path, bundled: Option<&Path>, in_use: impl IntoIterator<Item = &'a PathBuf>) -> Self {
+        let mut closed: Vec<PathBuf> = ["plugins", "session", "ipfilter"].map(|d| data_dir.join(d)).into();
+        closed.extend(bundled.map(Path::to_path_buf));
+        closed.extend(startup_folders());
+        let mut open = vec![data_dir.join("downloads")];
+        open.extend(in_use.into_iter().filter(|f| !saves_inside(data_dir, &[], f)).cloned());
+        Self { closed, data: Some(data_dir.to_path_buf()), open }
     }
 
     /// Whether `folder` is one of them, or inside one.
@@ -30,13 +36,13 @@ impl OffLimits {
 
     /// Whether `folder`, or any of the folders that `files` need in it, would be.
     pub fn hold_any(&self, folder: &Path, files: &[&Path]) -> bool {
-        any_inside(folder, files, &self.folders, self.downloads.as_deref())
+        any_inside(folder, files, &self.closed, &[]) || any_inside(folder, files, self.data.as_slice(), &self.open)
     }
 }
 
 /// Whether any of `files` in `folder` would be in `own`.
 pub fn saves_inside(folder: &Path, files: &[&Path], own: &Path) -> bool {
-    any_inside(folder, files, &[own.to_path_buf()], None)
+    any_inside(folder, files, &[own.to_path_buf()], &[])
 }
 
 /// A folder as it is compared: its real name, and which one on the disk it is if it exists.
@@ -58,22 +64,22 @@ impl Place {
     }
 }
 
-/// Whether `folder`, or a folder that `files` need in it, is one of `own` or inside one, and not in `but`. However any of them
+/// Whether `folder`, or a folder that `files` need in it, is one of `own` or inside one, and not in one of `but`. However any of them
 /// is written and whether it exists yet or not; what can't be told counts as inside.
-fn any_inside(folder: &Path, files: &[&Path], own: &[PathBuf], but: Option<&Path>) -> bool {
+fn any_inside(folder: &Path, files: &[&Path], own: &[PathBuf], but: &[PathBuf]) -> bool {
     if own.is_empty() {
         return false;
     }
     let folders: HashSet<PathBuf> = files.iter().filter_map(|f| folder.join(f).parent().map(Path::to_path_buf)).chain([folder.to_path_buf()]).collect();
     let Some(own) = own.iter().map(|o| Place::of(o)).collect::<Option<Vec<_>>>() else { return true };
-    let but = but.and_then(Place::of);
+    let but: Vec<Place> = but.iter().filter_map(|b| Place::of(b)).collect();
     // A torrent can have thousands of folders; most of them are yet to be made in the same one.
     let mut known: HashMap<PathBuf, Vec<Id>> = HashMap::new();
     folders.iter().any(|f| {
         let Some((path, exists)) = real(f) else { return true };
         let name = name(&path);
         let ids = known.entry(exists).or_insert_with_key(|e| e.ancestors().filter_map(identity).collect());
-        own.iter().any(|o| o.contains(&name, ids)) && !but.as_ref().is_some_and(|b| b.contains(&name, ids))
+        own.iter().any(|o| o.contains(&name, ids)) && !but.iter().any(|b| b.contains(&name, ids))
     })
 }
 
@@ -149,7 +155,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("drift-off-limits-{}", std::process::id()));
         let (data, bundled) = (root.join("data"), root.join("app/bundled-plugins"));
         std::fs::create_dir_all(data.join("plugins")).unwrap();
-        let off = OffLimits::new(&data, Some(&bundled));
+        let off = OffLimits::new(&data, Some(&bundled), []);
         for bad in [data.clone(), data.join("plugins/evil"), data.join("session"), data.join("downloads/../plugins"), root.join("new/../data/plugins"), bundled.clone(), bundled.join("x")] {
             assert!(off.holds(&bad), "{}", bad.display());
         }
@@ -163,11 +169,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn a_save_folder_in_the_data_folder_that_was_set_before_stays_usable() {
+        let root = std::env::temp_dir().join(format!("drift-off-limits-set-{}", std::process::id()));
+        let data = root.join("data");
+        std::fs::create_dir_all(data.join("saves")).unwrap();
+        let off = |set: &[PathBuf]| OffLimits::new(&data, None, set);
+        let some = off(&[data.join("saves"), data.join("films/new")]);
+        for good in ["saves", "saves/Linux", "films/new"] {
+            assert!(!some.holds(&data.join(good)), "{good}");
+        }
+        assert!(!some.hold_any(&data.join("saves"), &[Path::new("a/b")]));
+        assert!(some.hold_any(&data.join("saves"), &[Path::new("../plugins/x")]));
+        for bad in ["", "films", "other", "plugins", "session"] {
+            assert!(some.holds(&data.join(bad)), "{bad}");
+        }
+        // The data folder itself, one around it, and those with programs or lists in them: set or not, they stay closed.
+        for set in [data.clone(), data.join("saves/.."), root.clone(), data.join("plugins"), data.join("session/x"), data.join("ipfilter")] {
+            let off = off(std::slice::from_ref(&set));
+            for bad in [data.clone(), data.join("other"), data.join("plugins/x"), data.join("session/x"), data.join("ipfilter")] {
+                assert!(off.holds(&bad), "{} with {} set", bad.display(), set.display());
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Only asks: nothing is written to these folders.
     #[cfg(windows)]
     #[test]
     fn the_windows_startup_folders_are_off_limits() {
-        let off = OffLimits::new(&std::env::temp_dir().join("drift-no-such-data"), None);
+        let off = OffLimits::new(&std::env::temp_dir().join("drift-no-such-data"), None, []);
         let mine = PathBuf::from(std::env::var_os("APPDATA").unwrap()).join(r"Microsoft\Windows\Start Menu\Programs\Startup");
         let all = PathBuf::from(std::env::var_os("ProgramData").unwrap()).join(r"microsoft\windows\start menu\programs\STARTUP\");
         assert!(off.holds(&mine) && off.holds(&mine.join("x")) && off.holds(&all), "{off:?}");
@@ -182,7 +213,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("drift-off-limits-alias-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("data/plugins")).unwrap();
-        let off = OffLimits::new(&root.join("data"), None);
+        let off = OffLimits::new(&root.join("data"), None, []);
         let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(root.join("way")).arg(root.join("data")).output().unwrap();
         assert!(made.status.success(), "{made:?}");
         assert!(off.holds(&root.join("way/plugins/new")));

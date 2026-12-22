@@ -192,7 +192,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let download_dir = settings.download_dir.clone().unwrap_or_else(|| data_dir.join("downloads"));
     // The first-party search sources ship inside the app and are installed into the data folder at every start.
     let bundled = app.path().resource_dir().ok().map(|d| d.join("bundled-plugins"));
-    let off_limits = drift_core::off_limits::OffLimits::new(&data_dir, bundled.as_deref());
+    let off_limits = drift_core::off_limits::OffLimits::new(&data_dir, bundled.as_deref(), settings.save_folders());
 
     // DRIFT_FAKE=<n> runs the UI against n fake torrents, no network.
     let demo = std::env::var("DRIFT_FAKE").ok().and_then(|v| v.parse::<usize>().ok());

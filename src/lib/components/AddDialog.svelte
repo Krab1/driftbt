@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { SvelteMap } from "svelte/reactivity";
   import { t as tr, tn } from "../i18n.svelte";
   import { api, type AddInput, type TorrentPreview } from "../api";
   import { linesLeft } from "../drafts";
@@ -27,7 +28,17 @@
   let preview = $state<TorrentPreview | null>(null);
   let previewing = $state(false);
   let previewError = $state("");
-  let selected = $state(new Set<number>());
+  /** The files to download of each source (its line or its file) of which some were unticked. Kept when another source
+      arrives and the list of files goes away. */
+  const picks = new SvelteMap<string | DraftFile, Set<number>>();
+  const shown = $derived(count === 1 ? (magnetLines[0] ?? ui.draftFiles[0]) : null);
+  const selected = $derived((shown ? picks.get(shown) : null) ?? new Set(preview?.files.map((f) => f.index)));
+
+  function pick(chosen: Set<number>) {
+    if (!shown || !preview) return;
+    if (chosen.size === preview.files.length) picks.delete(shown);
+    else picks.set(shown, chosen);
+  }
 
   const single = $derived<AddInput | null>(
     count !== 1 ? null : magnetLines.length ? lineInput(magnetLines[0]) : { kind: "file", bytes: ui.draftFiles[0].bytes },
@@ -55,7 +66,6 @@
         .then((p) => {
           if (stale) return;
           preview = p;
-          selected = new Set(p.files.map((f) => f.index));
         })
         .catch((e) => !stale && ((previewError = errorText(e)), (more = errorDetail(e) ?? "")))
         .finally(() => !stale && (previewing = false));
@@ -67,7 +77,6 @@
   });
 
   const chosenBytes = $derived(preview ? preview.files.filter((f) => selected.has(f.index)).reduce((a, f) => a + f.size, 0) : 0);
-  const allSelected = $derived(!!preview && selected.size === preview.files.length);
 
   async function pickFiles(list: FileList | null) {
     if (!list) return;
@@ -86,14 +95,14 @@
       error = tr("Paste a magnet link or choose a .torrent file.");
       return;
     }
-    if (preview && selected.size === 0) {
+    if ([...magnetLines, ...ui.draftFiles].some((s) => picks.get(s)?.size === 0)) {
       error = tr("Select at least one file to download.");
       return;
     }
     busy = true;
     error = "";
     more = "";
-    const only = preview && !allSelected ? [...selected] : undefined;
+    const only = (s: string | DraftFile) => (picks.has(s) ? [...picks.get(s)!] : undefined);
     let added = 0;
     // What is sent now: anything that arrives while adding stays in the dialog.
     const lines = magnetLines;
@@ -104,7 +113,7 @@
     let firstDetail = "";
     for (const m of lines) {
       try {
-        await api.add(lineInput(m, only), category || null);
+        await api.add(lineInput(m, only(m)), category || null);
         added++;
         addedLines.push(m);
       } catch (e) {
@@ -113,7 +122,7 @@
     }
     for (const f of files) {
       try {
-        await api.add({ kind: "file", bytes: f.bytes, only_files: only }, category || null);
+        await api.add({ kind: "file", bytes: f.bytes, only_files: only(f) }, category || null);
         added++;
         addedFiles.add(f);
       } catch (e) {
@@ -163,7 +172,7 @@
         <span class="num psize">{tr("{a} of {b}", { a: formatBytes(chosenBytes), b: formatBytes(preview.total_bytes) })}</span>
       </div>
       {#if preview.files.length > 1}
-        <div class="treebox"><FileTree files={preview.files} {selected} onchange={(n) => (selected = n)} /></div>
+        <div class="treebox"><FileTree files={preview.files} {selected} onchange={pick} /></div>
       {/if}
     </div>
   {/if}

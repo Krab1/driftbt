@@ -21,6 +21,8 @@ pub type SharedSettings = Arc<Mutex<Settings>>;
 /// Metadata is saved at once when it changes shape, and at most this often for the seeding clock.
 const SAVE_EVERY_SECS: u64 = 30;
 const SEED_GOAL_NOTE: &str = "Seeding goal reached";
+const MOVE_FAILED_NOTE: &str = "Couldn't move the files. They are still in their old folder.";
+const MOVE_OFF_LIMITS_NOTE: &str = "Couldn't move the files: Drift doesn't save into its own folders or the Windows startup folder. They are still in their old folder.";
 const FILES_MISSING_NOTE: &str = "Files missing. Resume to download them again, or remove the torrent";
 
 /// The data on disk is clearly less than the last run left: all of it gone, or over 2% lost (a few pieces a crash
@@ -723,7 +725,8 @@ impl Manager {
                 Ok(()) => drop(st.move_notes.remove(id)),
                 Err(e) => {
                     eprintln!("move failed: {e}");
-                    st.move_notes.insert(id.clone(), "Couldn't move the files. They are still in their old folder.".into());
+                    let off_limits = matches!(e, EngineError::Backend(raw) if raw.contains(crate::engine::OWN_FOLDER));
+                    st.move_notes.insert(id.clone(), if off_limits { MOVE_OFF_LIMITS_NOTE } else { MOVE_FAILED_NOTE }.into());
                 }
             }
         }
@@ -2062,6 +2065,18 @@ mod tests {
         engine.fail_resumes(false);
         m.guard_check(&vpn("ProtonVPN", true)).await.unwrap();
         assert_eq!(states(&m.tick().await.unwrap()), [(1, Seeding), (2, Paused)]);
+    }
+
+    #[tokio::test]
+    async fn a_move_to_a_folder_that_is_off_limits_says_why_it_failed() {
+        let (engine, m) = guarded("proton");
+        let a = m.add(mag(1), None, vec![]).await.unwrap();
+        for (why, said) in [(crate::engine::OWN_FOLDER, "its own folders"), ("disk trouble", "Couldn't move the files. ")] {
+            engine.fail_moves(Some(why));
+            assert!(m.relocate(&a, &std::env::temp_dir()).await.is_err());
+            let note = m.snapshot().await.unwrap()[0].note.clone().unwrap();
+            assert!(note.contains(said) && note.ends_with("still in their old folder."), "{note}");
+        }
     }
 
     #[tokio::test]

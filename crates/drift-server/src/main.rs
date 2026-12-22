@@ -10,6 +10,7 @@ use drift_core::background::{self, WatchEvent};
 use drift_core::engine::rqbit::{RqbitConfig, RqbitEngine};
 use drift_core::engine::TorrentEngine;
 use drift_core::events::completions;
+use drift_core::jsonfile::JsonFile;
 use drift_core::library::JsonMetaStore;
 use drift_core::manager::{GuardStatus, Manager, SharedSettings};
 use drift_core::netctl::{self, IpFilterService, NetControl};
@@ -71,11 +72,12 @@ fn parse_args() -> Result<Args, String> {
 /// The token lives next to the settings; created once, 256 random bits.
 fn load_or_create_token(dir: &std::path::Path) -> Result<(String, bool), String> {
     let path = dir.join("server.json");
-    if let Ok(bytes) = std::fs::read(&path) {
-        drift_core::jsonfile::close_to_others(&path);
-        if let Some(t) = serde_json::from_slice::<serde_json::Value>(drift_core::jsonfile::strip_bom(&bytes)).ok().and_then(|v| v["token"].as_str().map(String::from)).filter(|t| t.len() >= 32) {
-            return Ok((t, false));
-        }
+    // Never a new one in place of one that can't be read: whoever uses the old one would be locked out.
+    let saved = JsonFile::new(&path)
+        .load_or_refuse(|b| serde_json::from_slice::<serde_json::Value>(b).ok()?["token"].as_str().filter(|t| t.len() >= 32).map(String::from))
+        .map_err(|e| format!("couldn't read the access token in {}: {e}. Try again, or delete that file to get a new token", path.display()))?;
+    if let Some(t) = saved {
+        return Ok((t, false));
     }
     let mut raw = [0u8; 32];
     getrandom::fill(&mut raw).map_err(|e| format!("couldn't get random bytes for the token: {e}"))?;
@@ -85,15 +87,35 @@ fn load_or_create_token(dir: &std::path::Path) -> Result<(String, bool), String>
     Ok((token, true))
 }
 
+/// How long the parts of the server get to end.
+#[derive(Clone, Copy)]
+struct Ends {
+    requests: Duration,
+    simulators: Duration,
+    engine: Duration,
+}
+
+impl Ends {
+    const fn total(self) -> u64 {
+        self.requests.as_secs() + self.simulators.as_secs() + self.engine.as_secs()
+    }
+}
+
+/// Together under the 10 s after which `docker stop` kills.
+const USUAL: Ends = Ends { requests: Duration::from_secs(3), simulators: Duration::from_secs(2), engine: Duration::from_secs(4) };
+/// Windows kills a program about 5 s after its console was closed or the shutdown began.
+const HURRIED: Ends = Ends { requests: Duration::from_secs(1), simulators: Duration::from_secs(1), engine: Duration::from_secs(2) };
+const _: () = assert!(USUAL.total() < 10 && HURRIED.total() < 5);
+
 /// Ends when somebody asks the server to stop: Ctrl+C, `systemctl stop` or `docker stop` (SIGTERM), or on Windows a closed
-/// console, Ctrl+Break or the computer shutting down.
-async fn asked_to_stop() -> std::io::Result<()> {
+/// console, Ctrl+Break or the computer shutting down. Says how much time there is.
+async fn asked_to_stop() -> std::io::Result<Ends> {
     #[cfg(unix)]
     {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         tokio::select! {
-            r = tokio::signal::ctrl_c() => r,
-            _ = term.recv() => Ok(()),
+            r = tokio::signal::ctrl_c() => r.map(|()| USUAL),
+            _ = term.recv() => Ok(USUAL),
         }
     }
     #[cfg(windows)]
@@ -101,18 +123,13 @@ async fn asked_to_stop() -> std::io::Result<()> {
         use tokio::signal::windows;
         let (mut brk, mut close, mut shutdown) = (windows::ctrl_break()?, windows::ctrl_close()?, windows::ctrl_shutdown()?);
         tokio::select! {
-            r = tokio::signal::ctrl_c() => r,
-            _ = brk.recv() => Ok(()),
-            _ = close.recv() => Ok(()),
-            _ = shutdown.recv() => Ok(()),
+            r = tokio::signal::ctrl_c() => r.map(|()| USUAL),
+            _ = brk.recv() => Ok(USUAL),
+            _ = close.recv() => Ok(HURRIED),
+            _ = shutdown.recv() => Ok(HURRIED),
         }
     }
 }
-
-/// Together under the 10 s after which `docker stop` kills.
-const REQUESTS_END: Duration = Duration::from_secs(3);
-const SIMULATORS_END: Duration = Duration::from_secs(2);
-const ENGINE_END: Duration = Duration::from_secs(4);
 
 #[tokio::main]
 async fn main() {
@@ -148,7 +165,7 @@ async fn run() -> Result<(), String> {
     let download_dir = settings.download_dir.clone().unwrap_or_else(|| data_dir.join("downloads"));
     // Next to the program: the first-party search sources, installed into the data folder at start.
     let bundled = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("bundled-plugins")));
-    let off_limits = OffLimits::new(&data_dir, bundled.as_deref());
+    let off_limits = OffLimits::new(&data_dir, bundled.as_deref(), settings.save_folders());
     let net_cfg = netctl::network_config(&settings, IpFilterService::new(data_dir.join("ipfilter")).active_file(&settings.ip_filter));
     let rqbit = Arc::new(
         RqbitEngine::new(RqbitConfig {
@@ -267,12 +284,16 @@ async fn run() -> Result<(), String> {
         eprintln!("WARNING: listening beyond this computer over plain http. The token and your torrent list can be read on the network; put it behind a VPN or an HTTPS reverse proxy.");
     }
     let stopping = shared.stopping.clone();
+    let ends = Arc::new(Mutex::new(USUAL));
     let serve = axum::serve(listener, router(shared.clone())).with_graceful_shutdown({
-        let stopping = stopping.clone();
+        let (stopping, ends) = (stopping.clone(), ends.clone());
         async move {
-            if let Err(e) = asked_to_stop().await {
-                eprintln!("can't listen for the signal to stop: {e}");
-                std::future::pending::<()>().await;
+            match asked_to_stop().await {
+                Ok(e) => *ends.lock().unwrap() = e,
+                Err(e) => {
+                    eprintln!("can't listen for the signal to stop: {e}");
+                    std::future::pending::<()>().await;
+                }
             }
             stopping.send_replace(true);
         }
@@ -280,17 +301,44 @@ async fn run() -> Result<(), String> {
     let mut stop = stopping.subscribe();
     let too_long = async {
         let _ = stop.wait_for(|s| *s).await;
-        tokio::time::sleep(REQUESTS_END).await;
+        let wait = ends.lock().unwrap().requests;
+        tokio::time::sleep(wait).await;
     };
     let served = tokio::select! {
         r = serve.into_future() => r.map_err(|e| e.to_string()),
         () = too_long => Ok(()),
     };
+    let ends = *ends.lock().unwrap();
     // First, or it would start them again.
     simulators.abort();
-    let _ = tokio::time::timeout(SIMULATORS_END, shared.svc.plugins.stop_unwanted_simulators(&[])).await;
-    if tokio::time::timeout(ENGINE_END, rqbit.shutdown()).await.is_err() {
+    let _ = tokio::time::timeout(ends.simulators, shared.svc.plugins.stop_unwanted_simulators(&[])).await;
+    if tokio::time::timeout(ends.engine, rqbit.shutdown()).await.is_err() {
         eprintln!("the torrent engine didn't stop in time");
     }
     served
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_or_create_token;
+
+    #[test]
+    fn a_token_is_made_only_when_there_is_none() {
+        let dir = std::env::temp_dir().join(format!("drift-srv-token-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (token, fresh) = load_or_create_token(&dir).unwrap();
+        assert!(fresh && token.len() == 64);
+        assert_eq!(load_or_create_token(&dir).unwrap(), (token, false));
+        let file = dir.join("server.json");
+        for damaged in ["", "{}", r#"{"token":"short"}"#] {
+            std::fs::write(&file, damaged).unwrap();
+            assert!(load_or_create_token(&dir).unwrap_err().contains("server.json"), "{damaged}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), damaged, "it was replaced");
+        }
+        // There, but it can't be read.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(load_or_create_token(&dir).unwrap_err().contains("server.json"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

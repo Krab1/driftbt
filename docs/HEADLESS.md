@@ -17,7 +17,7 @@ drift-server --data-dir D:\drift-data --ui-dir D:\drift\ui
 
 First start creates the **access token** (256 random bits, kept in `<data-dir>/server.json`) and prints it once. Open `http://127.0.0.1:8793/`, paste the token, done. Settings are the same file format as the desktop app, so every option (speed limits, schedule, watch folder, proxy, IP lists, VPN guard, search sources) is in **Settings** in the web UI.
 
-Stop it with Ctrl+C, `systemctl stop` or `docker stop` (SIGTERM), or on Windows Ctrl+Break or closing its console: it lets open requests finish for 3 s, ends its simulator plugins, saves the session and exits, in under 10 s. A move of files that is cut off is finished or undone at the next start.
+Stop it with Ctrl+C, `systemctl stop` or `docker stop` (SIGTERM), or on Windows Ctrl+Break or closing its console: it lets open requests finish for 3 s, ends its simulator plugins, saves the session and exits, in under 10 s. When its console is closed or Windows shuts down it takes at most about 4 s (1 s for the requests), because Windows kills it after about 5. A move of files that is cut off is finished or undone at the next start.
 
 If `settings.json` is there but can't be read (another program holds it, or it is damaged), the server says so and exits without starting any torrent, because the proxy and the VPN guard are set in it. Put back a good copy, or delete it to start over with the first-run settings.
 
@@ -32,9 +32,15 @@ By default it listens on this computer only. To use it from your phone or laptop
 - **Best:** keep `127.0.0.1` and put it behind your VPN (WireGuard, Tailscale) or an HTTPS reverse proxy (Caddy, nginx) that forwards to it.
 - **Directly on your LAN:** `--bind 0.0.0.0:8793`. The server warns when you do this. It speaks plain http, so the token and your torrent list can be read by anyone on that network. TLS is not built in yet.
 
-Every `/api/...` call except `/api/health` needs `Authorization: Bearer <token>`. There is no cookie, so a web page on another site can't ride on your session. Anyone who has the token controls the server, and can have files written to any folder its account can write to, except Drift's own data (the `downloads` folder in it is fine) and the Windows startup folders. So treat the token like a login on that machine, run the server under an account that can write only where it needs to, and delete `server.json` (then restart) to make a new one.
+Every `/api/...` call except `/api/health` needs `Authorization: Bearer <token>`. There is no cookie, so a web page on another site can't ride on your session. Anyone who has the token controls the server, and can have files written to any folder its account can write to, except Drift's own data (the `downloads` folder in it is fine, and so is a save folder that was set in it when the server started, except the data folder itself and `plugins`, `session` and `ipfilter`) and the Windows startup folders. So treat the token like a login on that machine, run the server under an account that can write only where it needs to, and delete `server.json` (then restart) to make a new one. A `server.json` that is there but can't be read stops the start; it is never replaced by itself.
 
-The files with secrets (`server.json` with the token, `settings.json` with the proxy password, `secrets.json` and `plugins/.secrets.json` with search keys) can be read only by the account the server runs as; on Windows the system and administrators can too. A server from before this change left them readable to every account that can open the data folder: they are closed at the next start, but if other people use that machine, make a new token and new keys. On a disk without permissions (FAT, exFAT) they stay open to all.
+The files with secrets (`server.json` with the token, `settings.json` with the proxy password, `secrets.json` and `plugins/.secrets.json` with search keys) can be read only by the account the server runs as; on Windows the system and administrators can too. A server from before this change left them readable to every account that can open the data folder: they are closed at the next start, but if other people use that machine, make a new token and new keys. On a disk without permissions (FAT, exFAT) they stay open to all, and so they do on a share whose server doesn't know this account by the same ID.
+
+If Drift can't read its own files after Windows was reinstalled, the disk was moved to another PC or the server runs as another account, they are still closed to all but the old account. Stop Drift and, in a terminal opened **as administrator**, give them the permissions of their folder again (the new account needs access to that folder); Drift closes them for the new account at its next start:
+
+```
+icacls "D:\drift-data\*.json" /reset /T /C
+```
 
 ## What doesn't work remotely
 

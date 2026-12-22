@@ -92,7 +92,7 @@ impl Service {
     /// saved any more; torrents are refused there all the same.
     fn wants_off_limits(&self, new: &Settings) -> bool {
         fn folders(s: &Settings) -> impl Iterator<Item = &PathBuf> {
-            [&s.download_dir, &s.move_on_complete, &s.watch_dir].into_iter().chain(s.categories.iter().map(|c| &c.save_path)).flatten()
+            s.save_folders().chain(&s.watch_dir)
         }
         let now = self.settings.lock().unwrap().clone();
         folders(new).any(|f| !folders(&now).any(|n| n == f) && self.off_limits.holds(f))

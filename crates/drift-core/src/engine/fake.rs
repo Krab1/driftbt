@@ -15,6 +15,7 @@ pub struct FakeEngine {
     hold_adds: std::sync::atomic::AtomicBool,
     /// Test hook: `add` fails with this text.
     fail_adds: Mutex<Option<String>>,
+    fail_moves: Mutex<Option<String>>,
     /// Test hook: this many adds end in `Timeout` first.
     time_out_adds: std::sync::atomic::AtomicUsize,
     /// Test hook: while set, `relocate` waits (a long copy).
@@ -70,6 +71,11 @@ impl FakeEngine {
     /// Test helper: make `add` fail (or work again with `None`).
     pub fn fail_adds(&self, why: Option<&str>) {
         *self.fail_adds.lock().unwrap() = why.map(str::to_string);
+    }
+
+    /// Test helper: every move fails with `why`.
+    pub fn fail_moves(&self, why: Option<&str>) {
+        *self.fail_moves.lock().unwrap() = why.map(str::to_string);
     }
 
     /// Test helper: the next `n` adds find nobody who can send the details.
@@ -402,6 +408,9 @@ impl TorrentEngine for FakeEngine {
 
     async fn relocate(&self, id: &TorrentId, dest: &std::path::Path) -> Result<()> {
         self.inner.lock().unwrap().moves.push(id.clone());
+        if let Some(why) = self.fail_moves.lock().unwrap().clone() {
+            return Err(EngineError::Backend(why));
+        }
         while self.hold_moves.load(std::sync::atomic::Ordering::SeqCst) {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }

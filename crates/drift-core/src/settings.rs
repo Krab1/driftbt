@@ -152,6 +152,11 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Every folder that is set for torrents to be saved in.
+    pub fn save_folders(&self) -> impl Iterator<Item = &PathBuf> {
+        [&self.download_dir, &self.move_on_complete].into_iter().chain(self.categories.iter().map(|c| &c.save_path)).flatten()
+    }
+
     /// The limits in force at this local time: an active schedule slot replaces the global limits.
     /// `weekday`: 0 = Monday ... 6 = Sunday; `minute`: minutes after local midnight.
     pub fn limits_at(&self, weekday: u8, minute: u16) -> (crate::model::Limits, bool) {

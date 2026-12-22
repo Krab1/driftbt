@@ -130,6 +130,8 @@
   const hasFiles = (e: DragEvent) => e.dataTransfer?.types.includes("Files") ?? false;
 
   async function ondrop(e: DragEvent) {
+    // Text or a link goes where it is dropped, such as the Add dialog's box.
+    if (!hasFiles(e)) return;
     e.preventDefault();
     dragging = false;
     dragDepth = 0;
@@ -144,7 +146,7 @@
   {onpaste}
   {onkeydown}
   ondragenter={(e) => hasFiles(e) && (dragDepth++, (dragging = true))}
-  ondragleave={() => --dragDepth <= 0 && (dragging = false)}
+  ondragleave={(e) => hasFiles(e) && --dragDepth <= 0 && (dragging = false)}
   ondragover={(e) => hasFiles(e) && e.preventDefault()}
   {ondrop}
 />

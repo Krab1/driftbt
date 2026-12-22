@@ -4717,7 +4717,7 @@ mod tests {
         std::fs::create_dir_all(root.join("src/state/moves")).unwrap();
         std::fs::write(root.join("src/state/moves/x.json"), payload()).unwrap();
         let torrent = create_torrent(&root.join("src"), CreateTorrentOptions::default(), &BlockingSpawner::new(1)).await.unwrap().as_bytes().unwrap();
-        let off_limits = OffLimits::new(&root.join("data"), None);
+        let off_limits = OffLimits::new(&root.join("data"), None, []);
         let engine = RqbitEngine::new(RqbitConfig { persistence_dir: Some(state.clone()), off_limits, ..engine_cfg(&root.join("dl"), None) }).await.unwrap();
         let add = async |dir: PathBuf| {
             let mut req = AddRequest::new(AddSource::FileBytes(torrent.to_vec()));

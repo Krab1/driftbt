@@ -544,6 +544,7 @@
   "Files missing. Resume to download them again, or remove the torrent": "Faltan archivos. Reanuda para descargarlos de nuevo, o elimina el torrent",
   "Moving files…": "Moviendo archivos…",
   "Couldn't move the files. They are still in their old folder.": "No se pudieron mover los archivos. Siguen en su carpeta anterior.",
+  "Couldn't move the files: Drift doesn't save into its own folders or the Windows startup folder. They are still in their old folder.": "No se pudieron mover los archivos: Drift no guarda nada en sus propias carpetas ni en la carpeta de inicio de Windows. Siguen en su carpeta anterior.",
   "Couldn't save your settings. Check that the app data folder is writable.": "No se pudieron guardar los ajustes. Comprueba que la carpeta de datos de la aplicación se pueda escribir.",
   "No search sources are turned on. Turn one on in Settings, under Plugins.": "No hay fuentes de búsqueda activadas. Activa una en Ajustes, en Plugins.",
   "Turn the plugin on first, then test it.": "Activa primero el plugin y luego pruébalo.",

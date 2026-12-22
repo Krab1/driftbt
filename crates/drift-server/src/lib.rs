@@ -472,7 +472,7 @@ mod tests {
             secrets: Secrets::open(dir.join("secrets.json")),
             plugins: drift_core::plugins::Host::at(&dir),
             data_dir: dir.clone(),
-            off_limits: drift_core::off_limits::OffLimits::new(&dir, None),
+            off_limits: drift_core::off_limits::OffLimits::new(&dir, None, []),
             changing: Default::default(),
         });
         let (tx, _) = broadcast::channel(8);

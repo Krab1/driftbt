@@ -23,16 +23,16 @@ pub fn create(path: &Path) -> io::Result<File> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
     let f = o.open(path)?;
     #[cfg(windows)]
-    let _ = owner_only(&f);
+    let _ = owner_only(&f, path);
     Ok(f)
 }
 
-/// The same for a file that is there already.
+/// The same for a file that is there already. An error means that it is as open as its folder.
 pub fn restrict(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        owner_only(&std::fs::OpenOptions::new().access_mode(WRITE_DAC | READ_CONTROL).open(path)?)
+        owner_only(&std::fs::OpenOptions::new().access_mode(WRITE_DAC | READ_CONTROL).open(path)?, path)
     }
     #[cfg(unix)]
     {
@@ -46,13 +46,35 @@ use windows_sys::Win32::{Foundation::GENERIC_WRITE, Storage::FileSystem::{READ_C
 
 /// Replaces the permissions, inherited ones included, by full access for this account, the system and administrators.
 #[cfg(windows)]
-fn owner_only(f: &File) -> io::Result<()> {
+fn owner_only(f: &File, path: &Path) -> io::Result<()> {
+    // The account by name and not "the owner": what an elevated Drift makes belongs to the administrators.
+    close_unless_shut_out(f, path, &format!("D:P(A;;FA;;;{})(A;;FA;;;SY)(A;;FA;;;BA)", account()?))
+}
+
+/// Sets the permissions `sddl`, and goes back to those of the folder if Drift can't open its own file then: a file server may
+/// know this account by another SID.
+#[cfg(windows)]
+fn close_unless_shut_out(f: &File, path: &Path, sddl: &str) -> io::Result<()> {
+    use windows_sys::Win32::Security::{PROTECTED_DACL_SECURITY_INFORMATION, UNPROTECTED_DACL_SECURITY_INFORMATION};
+    set_permissions(f, sddl, PROTECTED_DACL_SECURITY_INFORMATION)?;
+    match File::open(path) {
+        // Not "in use", which is what a file that is still being made says: permissions are looked at first.
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            // An empty list of its own, so only what the folder hands down.
+            set_permissions(f, "D:", UNPROTECTED_DACL_SECURITY_INFORMATION)?;
+            Err(e)
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(windows)]
+fn set_permissions(f: &File, sddl: &str, inherit: u32) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT};
-    use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION};
-    // The account by name and not "the owner": what an elevated Drift makes belongs to the administrators.
-    let text: Vec<u16> = format!("D:P(A;;FA;;;{})(A;;FA;;;SY)(A;;FA;;;BA)", account()?).encode_utf16().chain(Some(0)).collect();
+    use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION};
+    let text: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
     let mut sd = std::ptr::null_mut();
     // SAFETY: `text` ends in a NUL; `sd` receives memory that is freed below, after the last use of `dacl`, which points into it.
     // The handle is open for the whole call.
@@ -65,7 +87,7 @@ fn owner_only(f: &File) -> io::Result<()> {
             // Never pass on "no list", which means access for everybody.
             Err(io::Error::last_os_error())
         } else {
-            match SetSecurityInfo(f.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), dacl, std::ptr::null()) {
+            match SetSecurityInfo(f.as_raw_handle(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION | inherit, std::ptr::null_mut(), std::ptr::null_mut(), dacl, std::ptr::null()) {
                 0 => Ok(()),
                 code => Err(io::Error::from_raw_os_error(code as i32)),
             }
@@ -151,6 +173,28 @@ pub(crate) mod tests {
         io::Write::write_all(&mut create(&new).unwrap(), b"x").unwrap();
         assert!(is_private(&new));
         assert_eq!(std::fs::read(&new).unwrap(), b"x");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// As on a share whose server knows this account by another SID.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_would_shut_us_out_stays_as_open_as_its_folder() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SOMEBODY_ELSE: &str = "D:P(A;;FA;;;S-1-5-21-1-2-3-1001)";
+        let dir = open_folder("shut-out");
+        // In use by nobody else (a new file) and shared (one that is there already).
+        for (name, share) in [("new", 0), ("old", 7)] {
+            let path = dir.join(name);
+            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).access_mode(GENERIC_WRITE | WRITE_DAC | READ_CONTROL).share_mode(share).open(&path).unwrap();
+            io::Write::write_all(&mut f, b"x").unwrap();
+            set_permissions(&f, SOMEBODY_ELSE, windows_sys::Win32::Security::PROTECTED_DACL_SECURITY_INFORMATION).unwrap();
+            assert_eq!(File::open(&path).unwrap_err().kind(), io::ErrorKind::PermissionDenied, "or this test shows nothing");
+            assert_eq!(close_unless_shut_out(&f, &path, SOMEBODY_ELSE).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+            drop(f);
+            assert_eq!(std::fs::read(&path).unwrap(), b"x");
+            assert!(!is_private(&path));
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
