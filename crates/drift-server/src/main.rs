@@ -71,6 +71,7 @@ fn parse_args() -> Result<Args, String> {
 fn load_or_create_token(dir: &std::path::Path) -> Result<(String, bool), String> {
     let path = dir.join("server.json");
     if let Ok(bytes) = std::fs::read(&path) {
+        drift_core::jsonfile::close_to_others(&path);
         if let Some(t) = serde_json::from_slice::<serde_json::Value>(drift_core::jsonfile::strip_bom(&bytes)).ok().and_then(|v| v["token"].as_str().map(String::from)).filter(|t| t.len() >= 32) {
             return Ok((t, false));
         }

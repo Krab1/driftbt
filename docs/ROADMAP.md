@@ -158,6 +158,7 @@ Bugs found by the real-app run and fixed: ticker task spawned before the app sta
 | [x] FIX-42 (checked in the mock: emptying and retyping keeps the box) | The custom speed box vanished while typing | It stays |
 | [x] FIX-43 (`TorrentView.goal`, filled from the library; null = the default. Unit test) | The Seeding goal dialog could not show a torrent's goal, because no backend sent it | The list carries it |
 | [x] FIX-45 (S-M2: a move, a folder setting and every file of an added torrent are checked against Drift's data folder except its `downloads`, the bundled plugins and the Windows startup folders. HTTP, path and engine tests on Windows, with a junction and the disk's own share. Not covered: startup folders of other users, what Linux desktops start) | With the API token a torrent could put a plugin in Drift's folder or a program in the startup folder | Both are refused; any other folder can still be chosen |
+| [x] FIX-46 (S-M3: every JSON file Drift writes is made for this account only, and one from an older version is closed when it is read; on Windows the system and administrators keep access. Tests on Windows in a folder open to everybody. **The Unix half (mode 0600) was not compiled or run here**; the data folder itself is not closed, because downloads can be in it) | The access token, search keys and proxy password could be read by other accounts where the data folder is open | Only the account Drift runs as reads them |
 
 ## Working agreements for agents
 - Pick the first `[ ]` task whose dependencies are done; mark `[~]` before you start.

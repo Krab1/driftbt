@@ -34,6 +34,8 @@ By default it listens on this computer only. To use it from your phone or laptop
 
 Every `/api/...` call except `/api/health` needs `Authorization: Bearer <token>`. There is no cookie, so a web page on another site can't ride on your session. Anyone who has the token controls the server, and can have files written to any folder its account can write to, except Drift's own data (the `downloads` folder in it is fine) and the Windows startup folders. So treat the token like a login on that machine, run the server under an account that can write only where it needs to, and delete `server.json` (then restart) to make a new one.
 
+The files with secrets (`server.json` with the token, `settings.json` with the proxy password, `secrets.json` and `plugins/.secrets.json` with search keys) can be read only by the account the server runs as; on Windows the system and administrators can too. A server from before this change left them readable to every account that can open the data folder: they are closed at the next start, but if other people use that machine, make a new token and new keys. On a disk without permissions (FAT, exFAT) they stay open to all.
+
 ## What doesn't work remotely
 
 Playing a file in your player and "Show in folder" act on the server's screen, so the web UI says they aren't available. Folder and file pickers become a typed path on the server's disk. Everything else behaves as in the desktop app.

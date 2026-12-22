@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
+use crate::private_file;
+
 /// One JSON file of the user's.
 pub struct JsonFile {
     path: PathBuf,
@@ -34,6 +36,9 @@ impl JsonFile {
             read = std::fs::read(&self.path);
         }
         self.unreadable.store(read.as_ref().is_err_and(|e| e.kind() != ErrorKind::NotFound), Ordering::Relaxed);
+        if read.is_ok() {
+            close_to_others(&self.path);
+        }
         read
     }
 
@@ -100,13 +105,20 @@ pub(crate) fn sync(f: &std::fs::File) -> std::io::Result<()> {
     f.sync_all()
 }
 
-/// Write to a temp file, then rename, so a crash never leaves a half-written file.
+/// For a file that an older Drift wrote: from now on only this account may read it. Says so when that isn't possible.
+pub fn close_to_others(path: &Path) {
+    if let Err(e) = private_file::restrict(path) {
+        eprintln!("other accounts on this computer may be able to read {}: {e}", path.display());
+    }
+}
+
+/// Write to a temp file, then rename, so a crash never leaves a half-written file. Only this account may read it.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = path.with_extension("json.tmp");
-    let mut f = std::fs::File::create(&tmp)?;
+    let mut f = private_file::create(&tmp)?;
     f.write_all(bytes)?;
     sync(&f)?;
     drop(f);
@@ -116,6 +128,22 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::private_file::tests::{is_private, open_folder};
+
+    /// The proxy password, the keys and the access token are in such files, some of them written by an older Drift.
+    #[test]
+    fn other_accounts_can_not_read_the_files() {
+        let dir = open_folder("json");
+        let (new, old) = (dir.join("new.json"), dir.join("old.json"));
+        write_atomic(&new, b"{}").unwrap();
+        assert!(is_private(&new));
+        write_atomic(&new, b"{ }").unwrap();
+        assert!(is_private(&new), "also once replaced");
+        std::fs::write(&old, "{}").unwrap();
+        assert!(JsonFile::new(&old).load_json::<serde_json::Value>().is_some());
+        assert!(is_private(&old), "closed when it is next read");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// The rename is refused here (a folder has the name), so the flush that was counted came before it.
     #[test]

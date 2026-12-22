@@ -21,6 +21,7 @@ pub mod off_limits;
 pub mod open_args;
 pub mod playlist;
 pub mod plugins;
+pub mod private_file;
 pub mod queue;
 pub mod rules;
 pub mod schedule;

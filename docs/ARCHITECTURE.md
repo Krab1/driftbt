@@ -151,7 +151,7 @@ Cold start < 1 s (measured 303 ms) · memory incl. WebView2 <= 130 MB private (m
 - Frontend: Vitest for stores/formatters; one Playwright smoke per milestone against the built app.
 
 ## Security / privacy defaults
-No telemetry, no update ping without opt-in. Local HTTP stream URL binds to 127.0.0.1 with a random token. No remote web UI unless the user enables it (post-v1, auth required). Never log magnet contents at info level.
+No telemetry, no update ping without opt-in. Local HTTP stream URL binds to 127.0.0.1 with a random token. No remote web UI unless the user enables it (post-v1, auth required). Never log magnet contents at info level. Files with secrets are readable only by the account Drift runs as (`core::private_file`, used by every `write_atomic`).
 
 ## Known risks (verify early — M0 spikes)
 1. **MSE/PE encryption** is not listed in librqbit's README. Some peers refuse plain connections. Spike: measure peer counts on a popular ISO vs a reference client. If poor, options: upstream contribution, or accept it.
