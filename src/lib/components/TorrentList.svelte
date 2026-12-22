@@ -3,6 +3,7 @@
   import { api } from "../api";
   import { torrents, type SortKey } from "../stores/torrents.svelte";
   import { ui, errorText } from "../stores/ui.svelte";
+  import { toggleResumes } from "../listKeys";
   import TorrentRow from "./TorrentRow.svelte";
   import Icon from "./Icon.svelte";
   import { COLUMNS, columns, type Column } from "../stores/columns.svelte";
@@ -138,7 +139,7 @@
     const t = torrents.all.find((x) => x.id === id);
     if (!t) return;
     try {
-      await (t.state === "paused" ? api.resume(id) : api.pause(id));
+      await (toggleResumes(t.state) ? api.resume(id) : api.pause(id));
       await torrents.refresh();
     } catch (e) {
       ui.fail(e);

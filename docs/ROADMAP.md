@@ -115,6 +115,7 @@ Bugs found by the real-app run and fixed: ticker task spawned before the app sta
 | ID | Task | Acceptance |
 |---|---|---|
 | [x] FIX-01 (0.1.58: folder names drop `\` and trailing dots/spaces; the output folder is always chosen by Drift; file paths with `..` or `:` are refused before the disk is touched, Windows only. Covered by 3 engine tests; not tried in the running app) | A torrent's name or file paths could write outside the download folder | Nothing from a torrent is written outside the chosen folder |
+| [x] FIX-02 (toggle sends resume for failed torrents too. Unit test) | "Retry" and Space on a failed row sent Pause | Both resume (retry) the torrent |
 
 ## Working agreements for agents
 - Pick the first `[ ]` task whose dependencies are done; mark `[~]` before you start.
