@@ -85,8 +85,8 @@ pub fn move_files(from: &Path, to: &Path, files: &[Item], commit: impl FnOnce() 
     Ok(settle(from, to, files, Side::New, false).unwrap_or(Settled::SpareLeft))
 }
 
-/// Ends a move that stopped part way, on the side that counts. Doing it again does no harm. It renames and deletes; a file
-/// that is whole on both sides is only read when a move is undone or the torrent has been running since, to tell a copy from
+/// Ends a move that stopped part way, on the side that counts. Doing it again does no harm. It renames (or, between drives,
+/// copies) and deletes; a file that is whole on both sides is only read when a move is undone or the torrent has been running since, to tell a copy from
 /// somebody else's file (if it can't be read, both stay). With `quick` no file is read or copied: what needs that is an
 /// error, or a spare that is left, for a later call. An error means a file is still on the wrong side, or on neither while the
 /// drive of one is away; the others are done. A file that is on neither although both drives are there is gone for good, and
@@ -172,7 +172,19 @@ pub fn settle(from: &Path, to: &Path, files: &[Item], side: Side, quick: bool) -
         if let Some(p) = src.parent() {
             std::fs::create_dir_all(p)?;
         }
-        std::fs::rename(&dst, &src).map(|()| Settled::Done)
+        if std::fs::rename(&dst, &src).is_ok() {
+            return Ok(Settled::Done);
+        }
+        // Another drive: the original was deleted after its copy was noted as done, and a power cut took the note back.
+        if quick {
+            return later(&dst);
+        }
+        if empty_stand_in && len(&src) == Some(0) {
+            std::fs::remove_file(&src)?;
+        }
+        bring(&dst, &src)?;
+        delete_spare(&dst);
+        Ok(Settled::Done)
     };
     let mut result = Ok(Settled::Done);
     for f in files {
@@ -300,7 +312,7 @@ fn bring(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 /// Gets the rename that made `p` onto the disk: the original may be deleted right after.
-fn flush_name(p: &Path) -> io::Result<()> {
+pub(crate) fn flush_name(p: &Path) -> io::Result<()> {
     // Windows writes the name down with the file, elsewhere it belongs to the folder.
     flush(if cfg!(windows) { p } else { p.parent().unwrap_or(p) })
 }
@@ -574,6 +586,31 @@ pub(crate) mod tests {
         settle(&from, &to, &[("a.bin".into(), 1)], Side::Old, false).unwrap();
         drop(held);
         assert!(from.join("a.bin").exists() && to.join("a.bin").exists());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    /// Between two drives a file can't be renamed back (here because it is held open): it is copied, but not while Drift starts.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_cannot_be_renamed_back_is_copied_back() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = scratch("copy-back");
+        let (from, to) = (root.join("from"), root.join("to"));
+        let files: [Item; 2] = [("sub/a.bin".into(), 5), ("emptied".into(), 5)];
+        put(&to.join("sub/a.bin"), "whole");
+        put(&to.join("emptied"), "whole");
+        put(&from.join("emptied"), "");
+        let hold = |p: &str| std::fs::OpenOptions::new().read(true).share_mode(1).open(to.join(p)).unwrap();
+        let held = [hold("sub/a.bin"), hold("emptied")];
+        assert_eq!(settle(&from, &to, &files, Side::Old, true).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(!from.join("sub/a.bin").exists());
+        settle(&from, &to, &files, Side::Old, false).unwrap();
+        let read = |p: &str| std::fs::read_to_string(from.join(p)).unwrap();
+        assert_eq!((read("sub/a.bin"), read("emptied")), ("whole".into(), "whole".into()));
+        drop(held);
+        settle(&from, &to, &files, Side::Old, false).unwrap();
+        assert!(!to.join("sub").exists() && !to.join("emptied").exists(), "one copy only");
+        assert_eq!((read("sub/a.bin"), read("emptied")), ("whole".into(), "whole".into()));
         std::fs::remove_dir_all(root).ok();
     }
 

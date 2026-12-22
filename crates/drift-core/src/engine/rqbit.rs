@@ -237,7 +237,9 @@ impl Move {
 
     fn save(&self, file: &Path) -> std::io::Result<()> {
         let json = serde_json::to_vec(self).map_err(std::io::Error::other)?;
-        insist(|| crate::jsonfile::write_atomic(file, &json))
+        insist(|| crate::jsonfile::write_atomic(file, &json))?;
+        // Originals are deleted on the strength of it.
+        fsmove::flush_name(file)
     }
 
     /// `save`, unless there is no place for notes.
@@ -2075,6 +2077,8 @@ impl TorrentEngine for RqbitEngine {
         let mv = Move { torrent: saved, to, files, moved: false, only_spares: false };
         let file = self.persistence_dir().map(|d| move_file(&d, &mv.torrent.hash));
         if let Err(e) = mv.save_to(file.as_deref()) {
+            // It can be there all the same, only not flushed. Nothing has moved, so the next look at it ends it.
+            self.finish_later(Duration::ZERO);
             return carry_on(failed(e)).await;
         }
         // Deleting from the session (not from disk) closes the files so they can be moved.
@@ -3532,6 +3536,21 @@ mod tests {
         assert_album_in(&next, &id, &root, &to).await;
         assert!(Arc::ptr_eq(&handle, &next.handle(&id).unwrap()), "the torrent was left alone");
         next.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The originals of copies go right after the note says the move is done, so that has to be on the disk by then.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn the_note_on_a_move_is_flushed_under_its_name() {
+        let root = scratch("note-flush");
+        let (_, engine, id) = saved_album(&root).await;
+        let torrent = engine.saved(&id).unwrap();
+        let mv: Move = serde_json::from_value(serde_json::json!({ "torrent": torrent, "to": root.join("done"), "files": [], "moved": true })).unwrap();
+        let before = crate::jsonfile::SYNCS.get();
+        mv.save(&root.join("note.json")).unwrap();
+        assert_eq!(crate::jsonfile::SYNCS.get(), before + 2);
+        engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 
