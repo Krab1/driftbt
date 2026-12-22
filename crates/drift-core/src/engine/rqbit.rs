@@ -141,23 +141,28 @@ fn plain_relative(p: &Path) -> bool {
     p.components().all(|c| matches!(c, std::path::Component::Normal(s) if !cfg!(windows) || !s.to_string_lossy().contains(':')))
 }
 
+/// What the folder of a torrent called `name` could be called before 0.1.58: what `folder_name` made of it then, and the name as
+/// it is, which librqbit used when it chose the folder.
+fn old_folder_names(name: &str) -> [PathBuf; 2] {
+    let then: String = name.chars().map(|c| if r#"/:*?"<>|"#.contains(c) || c.is_control() { '_' } else { c }).collect();
+    [then.trim().trim_end_matches('.').trim().into(), name.into()]
+}
+
 /// Whether a torrent's saved folder is one its name led to, outside the folder the user chose. Before 0.1.58 a name could do
-/// that: with `..`, or by being a share (`\\host\share`), which Windows signs in to as soon as it is looked at. A share the
-/// user chose is no such thing. New folders never have a `..` (see `without_dots`).
+/// that: with `..`, by starting at the root of the drive (`\ProgramData\x`), or by being a share (`\\host\share`), which
+/// Windows signs in to as soon as it is looked at. A share the user chose is no such thing. New folders never have a `..` (see
+/// `without_dots`).
 fn led_astray(folder: &Path, name: impl FnOnce() -> Option<String>) -> bool {
     use std::path::Component;
     if folder.components().any(|c| c == Component::ParentDir) {
         return true;
     }
-    let share = matches!(folder.components().next(), Some(Component::Prefix(p)) if !matches!(p.kind(), std::path::Prefix::Disk(_)));
-    share
-        && name().is_some_and(|name| {
-            // What `folder_name` made of a name then, and the name as it is, which librqbit used when it chose the folder. As
-            // both start with `\\`, joining them to the save folder gave just them.
-            let then: String = name.chars().map(|c| if r#"/:*?"<>|"#.contains(c) || c.is_control() { '_' } else { c }).collect();
-            let then = then.trim().trim_end_matches('.').trim();
-            folder == Path::new(then) || folder == Path::new(&name)
-        })
+    // Joining a name that starts at a root keeps only the drive or share of the save folder, or not even that.
+    let drive = match folder.components().next() {
+        Some(Component::Prefix(p)) => PathBuf::from(p.as_os_str()),
+        _ => PathBuf::new(),
+    };
+    name().is_some_and(|name| old_folder_names(&name).iter().any(|n| n.has_root() && folder == drive.join(n)))
 }
 
 /// A folder the user typed with `..` in it, written without.
@@ -4027,6 +4032,14 @@ mod tests {
         assert!(astray(r"\\evil\share\x", r"\\evil\share\x"));
         assert!(astray(r"\\evil\share", r"\\evil\share "), "as it was cleaned then");
         assert!(astray(r"\\evil\a_b", r"\\evil\a:b"));
+        // A name from the root of the drive (or share) of the save folder.
+        assert!(astray(r"C:\ProgramData\Start Menu\StartUp", r"\ProgramData\Start Menu\StartUp"));
+        assert!(astray(r"C:\ProgramData\a_b", r"\ProgramData\a:b. "));
+        assert!(astray(r"C:\ProgramData\x", "/ProgramData/x"));
+        assert!(astray(r"\\nas\media\x", r"\x"));
+        assert!(!astray(r"E:\dl\x", r"\x"));
+        assert!(!astray(r"E:\dl\_x", r"\x"));
+        assert!(!astray(r"E:\dl", "dl"));
         // Shares the user chose, whatever the torrent is called.
         assert!(!astray(r"\\nas\media\Album", "Album"));
         assert!(!astray(r"\\nas\media", "one file.bin"));
