@@ -93,6 +93,17 @@ fn window_active(app: &AppHandle, ui_visible: &AtomicBool) -> bool {
     native && ui_visible.load(Ordering::Relaxed)
 }
 
+/// Debug builds only: `DRIFT_DATA_DIR=<folder>` runs the app on a throwaway data folder (webview profile included),
+/// without single-instance forwarding and without touching the user's autostart entry.
+fn test_data_dir() -> Option<std::path::PathBuf> {
+    #[cfg(debug_assertions)]
+    {
+        std::env::var_os("DRIFT_DATA_DIR").map(Into::into)
+    }
+    #[cfg(not(debug_assertions))]
+    None
+}
+
 /// The window is built here (config has `create: false`) so we can start hidden, and so debug builds
 /// can open a DevTools-protocol port with `DRIFT_CDP_PORT=<port>` for driving the real UI in tests.
 fn create_main_window(app: &tauri::App, start_hidden: bool) -> tauri::Result<()> {
@@ -114,6 +125,9 @@ fn create_main_window(app: &tauri::App, start_hidden: bool) -> tauri::Result<()>
         }
         if port.is_some() || extra.is_some() {
             builder = builder.additional_browser_args(&args);
+        }
+        if let Some(d) = test_data_dir() {
+            builder = builder.data_directory(d.join("webview"));
         }
     }
     let window = builder.build()?;
@@ -155,15 +169,18 @@ fn create_tray(app: &tauri::App) -> tauri::Result<()> {
 
 // Composition root: engine, store, plugins and the background loops are wired here and nowhere else.
 fn main() {
-    let app = tauri::Builder::default()
-        // Must be first: a second launch (e.g. clicking a magnet link) forwards its arguments here and exits.
-        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+    let mut builder = tauri::Builder::default();
+    // Must be first: a second launch (e.g. clicking a magnet link) forwards its arguments here and exits.
+    if test_data_dir().is_none() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             show_main(app);
             let payload = platform::open_payload(&argv[1.min(argv.len())..]);
             if !payload.is_empty() {
                 let _ = app.emit("open-sources", payload);
             }
-        }))
+        }));
+    }
+    let app = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
@@ -177,7 +194,10 @@ fn main() {
             }
         })
         .setup(|app| {
-            let data_dir = app.path().app_data_dir()?;
+            let data_dir = match test_data_dir() {
+                Some(d) => d,
+                None => app.path().app_data_dir()?,
+            };
             // The headless server uses the same kind of folder; never both on one session.
             match drift_core::lock::DataDirLock::acquire(&data_dir)? {
                 Some(lock) => {
@@ -230,7 +250,7 @@ fn main() {
             };
 
             // Keep the OS autostart entry in step with the saved setting.
-            if autostart::is_enabled() != settings.start_with_windows {
+            if test_data_dir().is_none() && autostart::is_enabled() != settings.start_with_windows {
                 let _ = autostart::set(settings.start_with_windows);
             }
 
