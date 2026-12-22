@@ -168,6 +168,224 @@ fn create_tray(app: &tauri::App) -> tauri::Result<()> {
 }
 
 // Composition root: engine, store, plugins and the background loops are wired here and nowhere else.
+fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let data_dir = match test_data_dir() {
+        Some(d) => d,
+        None => app.path().app_data_dir()?,
+    };
+    // The headless server uses the same kind of folder; never both on one session.
+    match drift_core::lock::DataDirLock::acquire(&data_dir).map_err(|e| format!("It can't use its data folder {}: {e}", data_dir.display()))? {
+        Some(lock) => {
+            app.manage(lock);
+        }
+        None => return Err("Another Drift (the app or the headless server) is already using this data folder.".into()),
+    }
+    let store: Arc<dyn SettingsStore> = Arc::new(JsonFileStore::new(data_dir.join("settings.json")));
+    let mut settings = store.load().unwrap_or_else(|e| platform::stop_with_message(&e.to_string()));
+    if settings.download_dir.is_none() {
+        settings.download_dir = app.path().download_dir().ok();
+        // Only a first run writes the file.
+        if !data_dir.join("settings.json").exists() {
+            let _ = store.save(&settings);
+        }
+    }
+    let download_dir = settings.download_dir.clone().unwrap_or_else(|| data_dir.join("downloads"));
+    // The first-party search sources ship inside the app and are installed into the data folder at every start.
+    let bundled = app.path().resource_dir().ok().map(|d| d.join("bundled-plugins"));
+    let off_limits = drift_core::off_limits::OffLimits::new(&data_dir, bundled.as_deref());
+
+    // DRIFT_FAKE=<n> runs the UI against n fake torrents, no network.
+    let demo = std::env::var("DRIFT_FAKE").ok().and_then(|v| v.parse::<usize>().ok());
+    let (engine, rqbit): (Arc<dyn TorrentEngine>, Option<Arc<RqbitEngine>>) = match demo {
+        Some(n) => {
+            let fake = Arc::new(FakeEngine::demo(n));
+            let stepper = fake.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut t = tokio::time::interval(Duration::from_secs(1));
+                loop {
+                    t.tick().await;
+                    stepper.step();
+                }
+            });
+            (fake, None)
+        }
+        None => {
+            // The IP filter list from the last run is loaded straight away; refreshing happens later.
+            let net = netctl::network_config(&settings, drift_core::netctl::IpFilterService::new(data_dir.join("ipfilter")).active_file(&settings.ip_filter));
+            let real = tauri::async_runtime::block_on(RqbitEngine::new(RqbitConfig {
+                output_dir: download_dir,
+                listen: net.listen_port.map(|p| std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, p))),
+                dht: net.dht,
+                upnp: net.upnp,
+                persistence_dir: Some(data_dir.join("session")),
+                proxy: net.proxy,
+                blocklist_file: net.blocklist_file,
+                // Before anything can connect: the guard's own loop starts only later.
+                held: drift_core::guard::holds_at_start(&settings.vpn_guard),
+                off_limits: off_limits.clone(),
+            }))
+            .map_err(|e| {
+                // A port that is taken is the usual reason, and without a window it can't be changed.
+                let port = settings.listen_port.map(|p| format!("\n\nIt is set to use port {p}. If another program uses that port, close that program and start Drift again.")).unwrap_or_default();
+                format!("The torrent engine didn't start: {e}{port}")
+            })?;
+            let real = Arc::new(real);
+            (real.clone(), Some(real))
+        }
+    };
+
+    // Keep the OS autostart entry in step with the saved setting.
+    if test_data_dir().is_none() && autostart::is_enabled() != settings.start_with_windows {
+        let _ = autostart::set(settings.start_with_windows);
+    }
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let start_hidden = args.iter().any(|a| a == autostart::FLAG) && settings.start_minimized;
+    let visible = Arc::new(AtomicBool::new(!start_hidden));
+    let watched: Arc<Mutex<Option<(TorrentId, DetailPart)>>> = Arc::new(Mutex::new(None));
+
+    // The state must be registered before any loop starts: they look it up on their first tick.
+    let pending = platform::open_payload(&args);
+    let settings: SharedSettings = Arc::new(Mutex::new(settings));
+    let manager = Arc::new(TorrentManager::new(
+        engine.clone(),
+        Arc::new(JsonMetaStore::new(data_dir.join("library.json"))),
+        settings.clone(),
+    ));
+    tauri::async_runtime::block_on(manager.sync_limits())?;
+    let net = Arc::new(NetControl::new(engine.clone(), data_dir.join("ipfilter")));
+    let svc = Arc::new(drift_core::service::Service {
+        manager: manager.clone(),
+        engine: engine.clone(),
+        net: net.clone(),
+        store,
+        settings: settings.clone(),
+        secrets: drift_core::search::config::Secrets::open(data_dir.join("secrets.json")),
+        plugins: drift_core::plugins::Host::at_with_bundled(&data_dir, bundled.as_deref()),
+        data_dir: data_dir.clone(),
+        off_limits,
+    });
+    svc.switch_off_unapproved_plugins();
+    // Moves the old built-in search settings (Internet Archive, Torznab indexers and keys) into their plugins.
+    tauri::async_runtime::block_on(svc.migrate_search_to_plugins());
+    let svc_settings = svc.settings.clone();
+    let svc_plugins = svc.plugins.clone();
+    app.manage(AppState {
+        manager: manager.clone(),
+        net: net.clone(),
+        guard_status: Mutex::new(GuardStatus { state: drift_core::guard::Verdict::Off, paused: 0 }),
+        data_dir: data_dir.clone(),
+        stream: tokio::sync::OnceCell::new(),
+        engine: engine.clone(),
+        svc,
+        caption_rect: Default::default(),
+        settings,
+        visible: visible.clone(),
+        watched: watched.clone(),
+        pending_open: Mutex::new(pending),
+        rqbit,
+    });
+
+    app.manage(when_done::WhenDoneState::default());
+
+    // Snapshot loop: 1 s while the window is visible, 5 s otherwise. Also detects completions.
+    {
+        let handle = app.handle().clone();
+        let vis = visible.clone();
+        let period_handle = app.handle().clone();
+        let mut prev: Vec<TorrentView> = Vec::new();
+        tauri::async_runtime::spawn(ticker::run(
+            manager.clone(),
+            move || Duration::from_secs(if window_active(&period_handle, &vis) { 1 } else { 5 }),
+            move |list| {
+                let state = handle.state::<AppState>();
+                let (notify, playlists) = {
+                    let s = state.settings.lock().unwrap();
+                    (s.notify_on_complete, s.media_player && s.playlist_on_complete)
+                };
+                for t in completions(prev.iter().map(|v| &v.stats), list.iter().map(|v| &v.stats)) {
+                    let _ = handle.emit("completed", Completed { id: t.id.clone(), name: t.name.clone() });
+                    if playlists {
+                        let (manager, engine, id) = (state.manager.clone(), state.engine.clone(), t.id.clone());
+                        tauri::async_runtime::spawn(async move {
+                            // Quietly does nothing for torrents without several media files.
+                            let _ = drift_core::service::playlist_on_complete(&manager, engine.as_ref(), &id).await;
+                        });
+                    }
+                    let focused = handle.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false);
+                    if notify && !focused {
+                        let title = handle.try_state::<NativeText>().map_or_else(|| "Download complete".to_string(), |n| n.complete.lock().unwrap().clone());
+                        let _ = handle.notification().builder().title(&title).body(&t.name).show();
+                    }
+                }
+                // Nobody is looking while the window is hidden or minimised, and the page asks for the list
+                // itself the moment it is shown again.
+                if window_active(&handle, &state.visible) {
+                    let _ = handle.emit("snapshot", &list);
+                }
+                when_done::observe(&handle, &list, state.manager.holds_off_finish());
+                prev = list;
+            },
+        ));
+    }
+
+    // Adds that were still waiting for their details when the app last closed.
+    {
+        let manager = manager.clone();
+        tauri::async_runtime::spawn(async move { manager.resume_pending().await });
+    }
+
+    // VPN guard, watch folder and IP list refresh: the loops live in core, shared with the headless server.
+    {
+        let handle = app.handle().clone();
+        tauri::async_runtime::spawn(background::vpn_guard(manager.clone(), svc_settings.clone(), move |status| {
+            *handle.state::<AppState>().guard_status.lock().unwrap() = status.clone();
+            let _ = handle.emit("guard", status);
+        }));
+        let handle = app.handle().clone();
+        tauri::async_runtime::spawn(background::watch_folder(manager.clone(), svc_settings.clone(), move |e| {
+            let _ = handle.emit(
+                "watch",
+                match e {
+                    WatchEvent::Added(name) => serde_json::json!({ "added": name }),
+                    WatchEvent::Invalid(name) => serde_json::json!({ "invalid": name }),
+                    WatchEvent::Taken(name) => serde_json::json!({ "taken": name }),
+                },
+            );
+        }));
+        let handle = app.handle().clone();
+        let plugins = svc_plugins.clone();
+        tauri::async_runtime::spawn(background::postprocess(manager.clone(), plugins, svc_settings.clone(), move |n| {
+            let _ = handle.emit("plugin_notice", serde_json::json!({ "text": n.text, "error": n.error }));
+        }));
+        tauri::async_runtime::spawn(drift_core::simulator::run(manager.clone(), svc_plugins.clone(), svc_settings.clone()));
+        tauri::async_runtime::spawn(background::ip_filter_refresh(net.clone(), svc_settings.clone()));
+    }
+
+    // Details loop: 2 Hz, only for the watched torrent and only while the window is visible.
+    {
+        let handle = app.handle().clone();
+        let (vis, watch, eng) = (visible.clone(), watched.clone(), engine.clone());
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let watched = watch.lock().unwrap().clone();
+                if let (true, Some((id, part))) = (window_active(&handle, &vis), watched) {
+                    if let Ok(d) = eng.details(&id).await {
+                        let _ = handle.emit("details", d.only(part));
+                    }
+                }
+            }
+        });
+    }
+
+    app.manage(updates::Pending::default());
+    tauri::async_runtime::spawn(updates::background(app.handle().clone()));
+    create_main_window(app, start_hidden)?;
+    create_tray(app)?;
+    Ok(())
+}
+
 fn main() {
     let mut builder = tauri::Builder::default();
     // Must be first: a second launch (e.g. clicking a magnet link) forwards its arguments here and exits.
@@ -193,219 +411,8 @@ fn main() {
                 }
             }
         })
-        .setup(|app| {
-            let data_dir = match test_data_dir() {
-                Some(d) => d,
-                None => app.path().app_data_dir()?,
-            };
-            // The headless server uses the same kind of folder; never both on one session.
-            match drift_core::lock::DataDirLock::acquire(&data_dir)? {
-                Some(lock) => {
-                    app.manage(lock);
-                }
-                None => return Err("Another Drift (the app or the headless server) is already using this data folder.".into()),
-            }
-            let store: Arc<dyn SettingsStore> = Arc::new(JsonFileStore::new(data_dir.join("settings.json")));
-            let mut settings = store.load().unwrap_or_else(|e| platform::stop_with_message(&e.to_string()));
-            if settings.download_dir.is_none() {
-                settings.download_dir = app.path().download_dir().ok();
-                // Only a first run writes the file.
-                if !data_dir.join("settings.json").exists() {
-                    let _ = store.save(&settings);
-                }
-            }
-            let download_dir = settings.download_dir.clone().unwrap_or_else(|| data_dir.join("downloads"));
-            // The first-party search sources ship inside the app and are installed into the data folder at every start.
-            let bundled = app.path().resource_dir().ok().map(|d| d.join("bundled-plugins"));
-            let off_limits = drift_core::off_limits::OffLimits::new(&data_dir, bundled.as_deref());
-
-            // DRIFT_FAKE=<n> runs the UI against n fake torrents, no network.
-            let demo = std::env::var("DRIFT_FAKE").ok().and_then(|v| v.parse::<usize>().ok());
-            let (engine, rqbit): (Arc<dyn TorrentEngine>, Option<Arc<RqbitEngine>>) = match demo {
-                Some(n) => {
-                    let fake = Arc::new(FakeEngine::demo(n));
-                    let stepper = fake.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let mut t = tokio::time::interval(Duration::from_secs(1));
-                        loop {
-                            t.tick().await;
-                            stepper.step();
-                        }
-                    });
-                    (fake, None)
-                }
-                None => {
-                    // The IP filter list from the last run is loaded straight away; refreshing happens later.
-                    let net = netctl::network_config(&settings, drift_core::netctl::IpFilterService::new(data_dir.join("ipfilter")).active_file(&settings.ip_filter));
-                    let real = tauri::async_runtime::block_on(RqbitEngine::new(RqbitConfig {
-                        output_dir: download_dir,
-                        listen: net.listen_port.map(|p| std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, p))),
-                        dht: net.dht,
-                        upnp: net.upnp,
-                        persistence_dir: Some(data_dir.join("session")),
-                        proxy: net.proxy,
-                        blocklist_file: net.blocklist_file,
-                        // Before anything can connect: the guard's own loop starts only later.
-                        held: drift_core::guard::holds_at_start(&settings.vpn_guard),
-                        off_limits: off_limits.clone(),
-                    }))
-                    .map_err(|e| format!("couldn't start the torrent engine: {e}"))?;
-                    let real = Arc::new(real);
-                    (real.clone(), Some(real))
-                }
-            };
-
-            // Keep the OS autostart entry in step with the saved setting.
-            if test_data_dir().is_none() && autostart::is_enabled() != settings.start_with_windows {
-                let _ = autostart::set(settings.start_with_windows);
-            }
-
-            let args: Vec<String> = std::env::args().skip(1).collect();
-            let start_hidden = args.iter().any(|a| a == autostart::FLAG) && settings.start_minimized;
-            let visible = Arc::new(AtomicBool::new(!start_hidden));
-            let watched: Arc<Mutex<Option<(TorrentId, DetailPart)>>> = Arc::new(Mutex::new(None));
-
-            // The state must be registered before any loop starts: they look it up on their first tick.
-            let pending = platform::open_payload(&args);
-            let settings: SharedSettings = Arc::new(Mutex::new(settings));
-            let manager = Arc::new(TorrentManager::new(
-                engine.clone(),
-                Arc::new(JsonMetaStore::new(data_dir.join("library.json"))),
-                settings.clone(),
-            ));
-            tauri::async_runtime::block_on(manager.sync_limits())?;
-            let net = Arc::new(NetControl::new(engine.clone(), data_dir.join("ipfilter")));
-            let svc = Arc::new(drift_core::service::Service {
-                manager: manager.clone(),
-                engine: engine.clone(),
-                net: net.clone(),
-                store,
-                settings: settings.clone(),
-                secrets: drift_core::search::config::Secrets::open(data_dir.join("secrets.json")),
-                plugins: drift_core::plugins::Host::at_with_bundled(&data_dir, bundled.as_deref()),
-                data_dir: data_dir.clone(),
-                off_limits,
-            });
-            svc.switch_off_unapproved_plugins();
-            // Moves the old built-in search settings (Internet Archive, Torznab indexers and keys) into their plugins.
-            tauri::async_runtime::block_on(svc.migrate_search_to_plugins());
-            let svc_settings = svc.settings.clone();
-            let svc_plugins = svc.plugins.clone();
-            app.manage(AppState {
-                manager: manager.clone(),
-                net: net.clone(),
-                guard_status: Mutex::new(GuardStatus { state: drift_core::guard::Verdict::Off, paused: 0 }),
-                data_dir: data_dir.clone(),
-                stream: tokio::sync::OnceCell::new(),
-                engine: engine.clone(),
-                svc,
-                caption_rect: Default::default(),
-                settings,
-                visible: visible.clone(),
-                watched: watched.clone(),
-                pending_open: Mutex::new(pending),
-                rqbit,
-            });
-
-            app.manage(when_done::WhenDoneState::default());
-
-            // Snapshot loop: 1 s while the window is visible, 5 s otherwise. Also detects completions.
-            {
-                let handle = app.handle().clone();
-                let vis = visible.clone();
-                let period_handle = app.handle().clone();
-                let mut prev: Vec<TorrentView> = Vec::new();
-                tauri::async_runtime::spawn(ticker::run(
-                    manager.clone(),
-                    move || Duration::from_secs(if window_active(&period_handle, &vis) { 1 } else { 5 }),
-                    move |list| {
-                        let state = handle.state::<AppState>();
-                        let (notify, playlists) = {
-                            let s = state.settings.lock().unwrap();
-                            (s.notify_on_complete, s.media_player && s.playlist_on_complete)
-                        };
-                        for t in completions(prev.iter().map(|v| &v.stats), list.iter().map(|v| &v.stats)) {
-                            let _ = handle.emit("completed", Completed { id: t.id.clone(), name: t.name.clone() });
-                            if playlists {
-                                let (manager, engine, id) = (state.manager.clone(), state.engine.clone(), t.id.clone());
-                                tauri::async_runtime::spawn(async move {
-                                    // Quietly does nothing for torrents without several media files.
-                                    let _ = drift_core::service::playlist_on_complete(&manager, engine.as_ref(), &id).await;
-                                });
-                            }
-                            let focused = handle.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false);
-                            if notify && !focused {
-                                let title = handle.try_state::<NativeText>().map_or_else(|| "Download complete".to_string(), |n| n.complete.lock().unwrap().clone());
-                                let _ = handle.notification().builder().title(&title).body(&t.name).show();
-                            }
-                        }
-                        // Nobody is looking while the window is hidden or minimised, and the page asks for the list
-                        // itself the moment it is shown again.
-                        if window_active(&handle, &state.visible) {
-                            let _ = handle.emit("snapshot", &list);
-                        }
-                        when_done::observe(&handle, &list, state.manager.holds_off_finish());
-                        prev = list;
-                    },
-                ));
-            }
-
-            // Adds that were still waiting for their details when the app last closed.
-            {
-                let manager = manager.clone();
-                tauri::async_runtime::spawn(async move { manager.resume_pending().await });
-            }
-
-            // VPN guard, watch folder and IP list refresh: the loops live in core, shared with the headless server.
-            {
-                let handle = app.handle().clone();
-                tauri::async_runtime::spawn(background::vpn_guard(manager.clone(), svc_settings.clone(), move |status| {
-                    *handle.state::<AppState>().guard_status.lock().unwrap() = status.clone();
-                    let _ = handle.emit("guard", status);
-                }));
-                let handle = app.handle().clone();
-                tauri::async_runtime::spawn(background::watch_folder(manager.clone(), svc_settings.clone(), move |e| {
-                    let _ = handle.emit(
-                        "watch",
-                        match e {
-                            WatchEvent::Added(name) => serde_json::json!({ "added": name }),
-                            WatchEvent::Invalid(name) => serde_json::json!({ "invalid": name }),
-                            WatchEvent::Taken(name) => serde_json::json!({ "taken": name }),
-                        },
-                    );
-                }));
-                let handle = app.handle().clone();
-                let plugins = svc_plugins.clone();
-                tauri::async_runtime::spawn(background::postprocess(manager.clone(), plugins, svc_settings.clone(), move |n| {
-                    let _ = handle.emit("plugin_notice", serde_json::json!({ "text": n.text, "error": n.error }));
-                }));
-                tauri::async_runtime::spawn(drift_core::simulator::run(manager.clone(), svc_plugins.clone(), svc_settings.clone()));
-                tauri::async_runtime::spawn(background::ip_filter_refresh(net.clone(), svc_settings.clone()));
-            }
-
-            // Details loop: 2 Hz, only for the watched torrent and only while the window is visible.
-            {
-                let handle = app.handle().clone();
-                let (vis, watch, eng) = (visible.clone(), watched.clone(), engine.clone());
-                tauri::async_runtime::spawn(async move {
-                    loop {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        let watched = watch.lock().unwrap().clone();
-                        if let (true, Some((id, part))) = (window_active(&handle, &vis), watched) {
-                            if let Ok(d) = eng.details(&id).await {
-                                let _ = handle.emit("details", d.only(part));
-                            }
-                        }
-                    }
-                });
-            }
-
-            app.manage(updates::Pending::default());
-            tauri::async_runtime::spawn(updates::background(app.handle().clone()));
-            create_main_window(app, start_hidden)?;
-            create_tray(app)?;
-            Ok(())
-        })
+        // An error returned from here ends in a panic, which a release build shows to nobody.
+        .setup(|app| setup(app).or_else(|e| platform::stop_with_message(&format!("Drift couldn't start.\n\n{e}"))))
         .invoke_handler(tauri::generate_handler![
             commands::list_torrents,
             commands::inspect_torrent,
@@ -460,7 +467,7 @@ fn main() {
             commands::set_native_text,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Drift");
+        .unwrap_or_else(|e| platform::stop_with_message(&format!("Drift couldn't start.\n\n{e}")));
 
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
