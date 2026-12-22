@@ -4,14 +4,16 @@ use std::collections::HashMap;
 
 use crate::model::{TorrentId, TorrentState, TorrentStats};
 
-/// Torrents that finished downloading between two snapshots: they were `Downloading` before and
-/// are `Seeding` now. Torrents that were merely checked and found complete, or that appear for
-/// the first time already seeding, are not completions. Takes anything that walks over stats, so a caller holding
-/// whole list rows compares them as they are instead of copying every torrent's stats out first.
+/// A new seed can finish between polls. Only count it if the engine actually received data.
+/// Restoring or checking an existing seed is silent.
 pub fn completions<'a, 'b>(prev: impl IntoIterator<Item = &'b TorrentStats>, curr: impl IntoIterator<Item = &'a TorrentStats>) -> Vec<&'a TorrentStats> {
     let before: HashMap<&TorrentId, TorrentState> = prev.into_iter().map(|t| (&t.id, t.state)).collect();
     curr.into_iter()
-        .filter(|t| t.state == TorrentState::Seeding && before.get(&t.id) == Some(&TorrentState::Downloading))
+        .filter(|t| t.state == TorrentState::Seeding && match before.get(&t.id) {
+            Some(TorrentState::Downloading) => true,
+            Some(TorrentState::Seeding) => false,
+            _ => t.received_data,
+        })
         .collect()
 }
 
@@ -28,6 +30,7 @@ mod tests {
             error_detail: None,
             total_bytes: 1,
             progress_bytes: 1,
+            received_data: false,
             uploaded_bytes: 0,
             down_bps: 0,
             up_bps: 0,

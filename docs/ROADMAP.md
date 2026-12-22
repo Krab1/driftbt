@@ -186,6 +186,18 @@ Bugs found by the real-app run and fixed: ticker task spawned before the app sta
 | [x] FIX-73 (Enter twice; the remove buttons of the schedule wait for the save; a save is given up on after 30 s, 5 min with IP lists; the Details button of a failed row moved beside its message, measured at 1024 px. Unit tests of the give-up; no real hung server) | Double Enter added a category or list twice, a quick second removal was ignored, one hung save held up all later ones, Details covered the ETA | None of these happen |
 | [x] FIX-74 (every network field waits 21 min, so a hung one now holds later saves that long; a late answer makes the window re-read; unit tests, row lock checked in the mock; no real hung server) | A port or proxy save that downloads IP lists was given up on after 30 s and could show a rolled-back value; a pending removal left the row editable; retrying an added time slot could add two; a changed proxy with a hidden password said the address was invalid | None of these happen |
 
+## 0.1.62 review follow-up
+
+| Task | Regression covered |
+|---|---|
+| [x] FIX-75 | A delayed IP list refresh cannot put back an old proxy after a settings change. |
+| [x] FIX-76 | Removing a torrent preserves skipped paths and files shared with another torrent. The same protection applies when deselecting files. |
+| [x] FIX-77 | A failed merged list write keeps the previous active count and the same input can be retried. |
+| [x] FIX-78 | Removing a torrent reports locked files that remain on disk and clears the removed entry. |
+| [x] FIX-79 | Pending pause and resume choices survive restart. |
+| [x] FIX-80 | A download between polls triggers completion actions once. A restored seed and a recheck alone do not. |
+| [x] FIX-81 | Skipped media stays out of playlists and its paths remain reserved. |
+
 ## Working agreements for agents
 - Pick the first `[ ]` task whose dependencies are done; mark `[~]` before you start.
 - If an acceptance criterion cannot be met, stop and write why in the task row; do not weaken it silently.

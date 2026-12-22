@@ -31,6 +31,9 @@ pub enum EngineError {
     /// Metadata could not be fetched in time (no peers, bad magnet, offline).
     #[error("timed out fetching torrent info")]
     Timeout,
+    /// The session entry is gone, but these paths were shared, uncertain or locked.
+    #[error("torrent removed with files left behind: {0}")]
+    FilesLeft(String),
     #[error("engine error: {0}")]
     Backend(String),
 }
@@ -68,7 +71,8 @@ pub trait TorrentEngine: Send + Sync {
     async fn pause(&self, id: &TorrentId) -> Result<()>;
     async fn resume(&self, id: &TorrentId) -> Result<()>;
     /// With `delete_files` it is a `Backend` with `OLD_COPY` in it, and nothing is removed, while an original that an earlier
-    /// move left can't be deleted. Without, that is still deleted later.
+    /// move left can't be deleted. Without, that is still deleted later. FilesLeft means the entry
+    /// itself is gone, but some of its current files could not safely be deleted.
     async fn remove(&self, id: &TorrentId, delete_files: bool) -> Result<()>;
     /// Hashes the files on disk again and keeps what is correct; the torrent shows as checking meanwhile and then
     /// carries on downloading whatever is missing or damaged. Keeps the torrent paused if it was paused. The torrent is
@@ -79,8 +83,8 @@ pub trait TorrentEngine: Send + Sync {
     /// files are put back where they were. The torrent is out of `list` meanwhile, and after an `Ok` it can take a moment
     /// longer to be back; a crash part way is put right at the next start.
     async fn relocate(&self, id: &TorrentId, dest: &std::path::Path) -> Result<()>;
-    /// Replace the set of files to download.
-    async fn set_files(&self, id: &TorrentId, selected: Vec<usize>) -> Result<()>;
+    /// Optionally delete previously selected files that are now unchecked, then repair shared pieces.
+    async fn set_files(&self, id: &TorrentId, selected: Vec<usize>, delete_unchecked: bool) -> Result<()>;
     async fn set_limits(&self, limits: Limits) -> Result<()>;
     /// Limits for this torrent alone, on top of the overall ones: the slower of the two always wins. Setting the
     /// same values again does nothing; a change is in force at once, without a restart. The engine forgets them if it

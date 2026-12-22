@@ -66,6 +66,9 @@ pub struct TorrentStats {
     pub error: Option<String>,
     pub total_bytes: u64,
     pub progress_bytes: u64,
+    /// At least one piece was received and verified in this live session, even between polls.
+    #[serde(skip)]
+    pub received_data: bool,
     pub uploaded_bytes: u64,
     pub down_bps: u64,
     pub up_bps: u64,

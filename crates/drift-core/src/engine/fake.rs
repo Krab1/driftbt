@@ -118,6 +118,7 @@ impl FakeEngine {
         let mut g = self.inner.lock().unwrap();
         if let Some(e) = g.torrents.get_mut(id) {
             if e.stats.state == TorrentState::Downloading {
+                e.stats.received_data |= bytes > 0;
                 e.stats.progress_bytes = (e.stats.progress_bytes + bytes).min(e.stats.total_bytes);
                 if e.stats.progress_bytes == e.stats.total_bytes {
                     e.stats.state = TorrentState::Seeding;
@@ -200,6 +201,7 @@ impl FakeEngine {
                     error_detail: (state == TorrentState::Error).then(|| "write failed: There is not enough space on the disk. (os error 112)".to_string()),
                     total_bytes: total,
                     progress_bytes: progress,
+                    received_data: false,
                     uploaded_bytes: next() % total,
                     down_bps: down,
                     up_bps: if state == TorrentState::Seeding { next() % 3_000_000 } else { 0 },
@@ -220,6 +222,7 @@ impl FakeEngine {
         for e in g.torrents.values_mut() {
             let s = &mut e.stats;
             if s.state == TorrentState::Downloading {
+                s.received_data |= s.down_bps > 0;
                 s.progress_bytes = (s.progress_bytes + s.down_bps).min(s.total_bytes);
                 if s.progress_bytes == s.total_bytes {
                     s.state = TorrentState::Seeding;
@@ -303,6 +306,7 @@ impl TorrentEngine for FakeEngine {
                 error_detail: None,
                 total_bytes: FAKE_TOTAL,
                 progress_bytes: 0,
+                received_data: false,
                 uploaded_bytes: 0,
                 down_bps: 0,
                 up_bps: 0,
@@ -419,11 +423,15 @@ impl TorrentEngine for FakeEngine {
         Ok(())
     }
 
-    async fn set_files(&self, id: &TorrentId, selected: Vec<usize>) -> Result<()> {
+    async fn set_files(&self, id: &TorrentId, selected: Vec<usize>, delete_unchecked: bool) -> Result<()> {
         let mut g = self.inner.lock().unwrap();
         let e = g.torrents.get_mut(id).ok_or(EngineError::NotFound)?;
+        let repair = delete_unchecked && e.files.iter().any(|f| f.selected && !selected.contains(&f.index));
         for f in &mut e.files {
             f.selected = selected.contains(&f.index);
+        }
+        if repair {
+            g.rechecks.push(id.clone());
         }
         Ok(())
     }
@@ -517,7 +525,7 @@ mod tests {
             Err(EngineError::InvalidInput(_))
         ));
         let id = e.add(magnet()).await.unwrap();
-        e.set_files(&id, vec![]).await.unwrap();
+        e.set_files(&id, vec![], false).await.unwrap();
         assert!(!e.details(&id).await.unwrap().files[0].selected);
         let l = Limits { down_bps: Some(1), up_bps: None };
         e.set_limits(l).await.unwrap();

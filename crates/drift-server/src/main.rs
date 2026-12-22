@@ -192,7 +192,7 @@ async fn run() -> Result<(), String> {
     let svc = Arc::new(Service {
         manager: manager.clone(),
         engine: engine.clone(),
-        net: net.clone(),
+        net,
         store,
         settings: settings.clone(),
         secrets: Secrets::open(data_dir.join("secrets.json")),
@@ -269,7 +269,7 @@ async fn run() -> Result<(), String> {
         }));
     }
     let simulators = tokio::spawn(drift_core::simulator::run(manager.clone(), shared.svc.plugins.clone(), settings.clone()));
-    tokio::spawn(background::ip_filter_refresh(net, settings));
+    tokio::spawn(background::ip_filter_refresh(shared.svc.clone()));
 
     let listener = tokio::net::TcpListener::bind(args.bind).await.map_err(|e| format!("can't listen on {}: {e}", args.bind))?;
     println!("drift-server {} listening on http://{}", drift_core::VERSION, listener.local_addr().unwrap_or(args.bind));

@@ -136,7 +136,7 @@ impl IpFilterService {
 
     /// Updates enabled lists that are due (or all of them with `force`), merges the good copies and
     /// returns the engine file plus whether its content changed since the engine last loaded it.
-    pub async fn refresh(&self, cfg: &IpFilterSettings, force: bool, now: u64) -> Refreshed {
+    pub async fn refresh(&self, cfg: &IpFilterSettings, force: bool, now: u64) -> std::io::Result<Refreshed> {
         for list in cfg.lists.iter().filter(|l| l.enabled && safe_id(&l.id)) {
             self.load_one(list, force, now).await;
         }
@@ -147,7 +147,23 @@ impl IpFilterService {
             }
         }
         let mut st = self.state.lock().unwrap();
-        // Lists removed from the settings no longer need their state or cache.
+        let (active_file, hash) = if cfg.enabled && !all.is_empty() {
+            let text = all.to_list_text();
+            let hash = fnv(&text);
+            // Older versions could persist a new hash after a failed rename. Verify the actual file too.
+            if !std::fs::read(self.active_path()).is_ok_and(|b| b == text.as_bytes()) {
+                jsonfile::write_atomic(&self.active_path(), text.as_bytes())?;
+            }
+            (Some(self.active_path()), Some(hash))
+        } else {
+            if let Err(e) = std::fs::remove_file(self.active_path()) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(e);
+                }
+            }
+            (None, None)
+        };
+        // A failed publication rolls the settings back, so keep their sources until it succeeds.
         let keep: Vec<&str> = cfg.lists.iter().map(|l| l.id.as_str()).collect();
         let gone: Vec<String> = st.lists.keys().filter(|k| !keep.contains(&k.as_str())).cloned().collect();
         for id in gone {
@@ -156,22 +172,11 @@ impl IpFilterService {
                 let _ = std::fs::remove_file(self.list_path(&id));
             }
         }
-        let (active_file, hash) = if cfg.enabled && !all.is_empty() {
-            let text = all.to_list_text();
-            let hash = fnv(&text);
-            if st.active_hash != Some(hash) || !self.active_path().exists() {
-                let _ = jsonfile::write_atomic(&self.active_path(), text.as_bytes());
-            }
-            (Some(self.active_path()), Some(hash))
-        } else {
-            let _ = std::fs::remove_file(self.active_path());
-            (None, None)
-        };
         let changed = st.active_hash != hash;
         st.active_hash = hash;
         st.active_ranges = hash.map(|_| all.len());
         self.save(&st);
-        Refreshed { active_file, changed }
+        Ok(Refreshed { active_file, changed })
     }
 }
 
@@ -218,7 +223,8 @@ impl NetControl {
     /// Makes the engine match the settings. The engine restarts its session only if something it needs changed.
     pub async fn apply(&self, s: &Settings, refresh: Refresh, now: u64) -> EngineResult<FilterStatus> {
         let active = if s.ip_filter.enabled && refresh != Refresh::No {
-            self.filter.refresh(&s.ip_filter, refresh == Refresh::Force, now).await.active_file
+            self.filter.refresh(&s.ip_filter, refresh == Refresh::Force, now).await
+                .map_err(|e| crate::engine::EngineError::Backend(format!("couldn't publish the IP filter: {e}")))?.active_file
         } else {
             self.filter.active_file(&s.ip_filter)
         };
@@ -254,7 +260,7 @@ mod tests {
         std::fs::write(d.join("b.txt"), "Bee:5.5.5.0-5.5.5.255\n").unwrap();
         let svc = IpFilterService::new(d.join("f"));
         let c = cfg(vec![list("a", &d.join("a.dat")), list("b", &d.join("b.txt"))]);
-        let r = svc.refresh(&c, false, 1000).await;
+        let r = svc.refresh(&c, false, 1000).await.unwrap();
         let file = r.active_file.expect("active file");
         assert!(r.changed);
         let merged = ipfilter::parse(&std::fs::read_to_string(&file).unwrap()).ranges;
@@ -265,7 +271,7 @@ mod tests {
         assert_eq!(IpFilterService::new(d.join("f")).status(&c).active_ranges, 2);
 
         // unchanged lists: same file, nothing for the engine to reload
-        assert!(!svc.refresh(&c, false, 2000).await.changed);
+        assert!(!svc.refresh(&c, false, 2000).await.unwrap().changed);
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -276,10 +282,10 @@ mod tests {
         std::fs::write(&src, "9.9.9.0/24\n").unwrap();
         let svc = IpFilterService::new(d.join("f"));
         let c = cfg(vec![list("a", &src)]);
-        assert!(svc.refresh(&c, false, 10).await.active_file.is_some());
+        assert!(svc.refresh(&c, false, 10).await.unwrap().active_file.is_some());
 
         std::fs::write(&src, "garbage only\n").unwrap();
-        let r = svc.refresh(&c, true, 20).await;
+        let r = svc.refresh(&c, true, 20).await.unwrap();
         assert!(r.active_file.is_some(), "the previous good copy is still in use");
         assert!(!r.changed);
         let st = svc.status(&c);
@@ -287,7 +293,7 @@ mod tests {
         assert_eq!(st.lists["a"].ranges, 1, "the good copy's size is still reported");
 
         std::fs::remove_file(&src).unwrap();
-        assert!(svc.refresh(&c, true, 30).await.active_file.is_some(), "a missing file doesn't drop the filter either");
+        assert!(svc.refresh(&c, true, 30).await.unwrap().active_file.is_some(), "a missing file doesn't drop the filter either");
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -298,17 +304,17 @@ mod tests {
         std::fs::write(&src, "9.9.9.0/24\n").unwrap();
         let svc = IpFilterService::new(d.join("f"));
         let mut c = cfg(vec![list("a", &src), list("../escape", &src)]);
-        assert!(svc.refresh(&c, false, 1).await.active_file.is_some());
+        assert!(svc.refresh(&c, false, 1).await.unwrap().active_file.is_some());
         assert!(!d.join("escape.txt").exists() && !d.join("f").join("escape.txt").exists());
 
         c.enabled = false;
-        let r = svc.refresh(&c, false, 2).await;
+        let r = svc.refresh(&c, false, 2).await.unwrap();
         assert_eq!(r, Refreshed { active_file: None, changed: true });
         assert!(svc.active_file(&c).is_none());
 
         c.enabled = true;
         c.lists[0].enabled = false;
-        assert!(svc.refresh(&c, false, 3).await.active_file.is_none(), "no enabled lists, nothing to filter");
+        assert!(svc.refresh(&c, false, 3).await.unwrap().active_file.is_none(), "no enabled lists, nothing to filter");
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -318,9 +324,9 @@ mod tests {
         let src = d.join("a.txt");
         std::fs::write(&src, "9.9.9.0/24\n").unwrap();
         let svc = IpFilterService::new(d.join("f"));
-        svc.refresh(&cfg(vec![list("a", &src)]), false, 1).await;
+        svc.refresh(&cfg(vec![list("a", &src)]), false, 1).await.unwrap();
         assert!(d.join("f/lists/a.txt").exists());
-        svc.refresh(&cfg(vec![]), false, 2).await;
+        svc.refresh(&cfg(vec![]), false, 2).await.unwrap();
         assert!(!d.join("f/lists/a.txt").exists());
         let _ = std::fs::remove_dir_all(d);
     }
@@ -332,9 +338,32 @@ mod tests {
         std::fs::write(&src, "9.9.9.0/24\n").unwrap();
         let c = cfg(vec![list("a", &src)]);
         let first = IpFilterService::new(d.join("f"));
-        assert!(first.refresh(&c, false, 1).await.changed);
+        assert!(first.refresh(&c, false, 1).await.unwrap().changed);
         let second = IpFilterService::new(d.join("f"));
-        assert!(!second.refresh(&c, false, 2).await.changed);
+        assert!(!second.refresh(&c, false, 2).await.unwrap().changed);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[tokio::test]
+    async fn a_failed_merge_is_retried_even_with_the_same_ranges() {
+        let d = dir("retry-merge");
+        let src = d.join("source.txt");
+        let engine = Arc::new(FakeEngine::new());
+        let net = NetControl::new(engine.clone(), d.join("f"));
+        let s = Settings { ip_filter: cfg(vec![list("a", &src)]), ..Default::default() };
+        std::fs::write(&src, "9.9.9.0/24\n").unwrap();
+        net.apply(&s, Refresh::Force, 1).await.unwrap();
+        let file = engine.network().blocklist_file.unwrap();
+        // Refuse the atomic write without depending on the platform's file sharing rules.
+        let tmp = file.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        std::fs::write(&src, "9.9.9.0/24\n1.2.3.0/24\n").unwrap();
+        assert!(net.apply(&s, Refresh::Force, 2).await.is_err());
+        assert_eq!(net.filter_status(&s).active_ranges, 1);
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("1.2.3.0"));
+        std::fs::remove_dir(tmp).unwrap();
+        assert_eq!(net.apply(&s, Refresh::Force, 3).await.unwrap().active_ranges, 2);
+        assert!(std::fs::read_to_string(file).unwrap().contains("1.2.3.0"));
         let _ = std::fs::remove_dir_all(d);
     }
 

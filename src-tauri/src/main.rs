@@ -278,7 +278,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         data_dir: data_dir.clone(),
         stream: tokio::sync::OnceCell::new(),
         engine: engine.clone(),
-        svc,
+        svc: svc.clone(),
         caption_rect: Default::default(),
         settings,
         visible: visible.clone(),
@@ -360,7 +360,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             let _ = handle.emit("plugin_notice", serde_json::json!({ "text": n.text, "error": n.error }));
         }));
         tauri::async_runtime::spawn(drift_core::simulator::run(manager.clone(), svc_plugins.clone(), svc_settings.clone()));
-        tauri::async_runtime::spawn(background::ip_filter_refresh(net.clone(), svc_settings.clone()));
+        tauri::async_runtime::spawn(background::ip_filter_refresh(svc));
     }
 
     // Details loop: 2 Hz, only for the watched torrent and only while the window is visible.

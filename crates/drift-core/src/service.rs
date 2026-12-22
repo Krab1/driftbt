@@ -6,7 +6,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::background::unix_now;
 use crate::engine::{EngineError, TorrentEngine};
 use crate::errors::ApiError;
 use crate::manager::{Manager, SharedSettings};
@@ -16,6 +15,10 @@ use crate::off_limits::OffLimits;
 use crate::playlist;
 use crate::search::{self, config::Secrets, SearchQuery, SearchReport};
 use crate::settings::{Settings, SettingsStore};
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
 
 pub struct Service {
     pub manager: Arc<Manager>,
@@ -284,8 +287,17 @@ impl Service {
     }
 
     pub async fn update_ip_lists(&self) -> Result<crate::netctl::FilterStatus, ApiError> {
+        self.refresh_ip_lists(Refresh::Force).await
+    }
+
+    /// A list refresh also applies the proxy and port. Read them under the same lock as settings saves.
+    pub(crate) async fn refresh_ip_lists(&self, refresh: Refresh) -> Result<crate::netctl::FilterStatus, ApiError> {
+        let _one = self.changing.lock().await;
         let s = self.settings.lock().unwrap().clone();
-        self.net.apply(&s, Refresh::Force, unix_now()).await.map_err(|e| {
+        if !s.ip_filter.enabled {
+            return Ok(self.net.filter_status(&s));
+        }
+        self.net.apply(&s, refresh, unix_now()).await.map_err(|e| {
             eprintln!("ip list update failed: {e}");
             ApiError::new("network", "Couldn't apply the IP filter. Your previous network settings are still in use.")
         })
@@ -310,13 +322,13 @@ pub async fn playlist_on_complete(manager: &Manager, engine: &dyn TorrentEngine,
 /// two video/audio files.
 pub async fn write_playlist(engine: &dyn TorrentEngine, id: &TorrentId) -> Result<Option<PathBuf>, EngineError> {
     let d = engine.details(id).await?;
-    let paths: Vec<String> = d.files.iter().map(|f| f.path.clone()).collect();
+    let paths: Vec<String> = d.files.iter().filter(|f| f.selected).map(|f| f.path.clone()).collect();
     let Some(text) = playlist::m3u8(&paths) else { return Ok(None) };
     let safe: String = d.stats.name.chars().map(|c| if r#"\/:*?"<>|"#.contains(c) { '_' } else { c }).collect();
     let name = if safe.trim().is_empty() { "playlist".to_string() } else { safe };
     // The torrent's own files are off limits even before they are on disk.
     let fold = |p: &str| p.replace('\\', "/").to_lowercase();
-    let theirs: HashSet<String> = paths.iter().map(|p| fold(p)).collect();
+    let theirs: HashSet<String> = d.files.iter().map(|f| fold(&f.path)).collect();
     let failed = |why: String| EngineError::Backend(format!("playlist write failed: {why}"));
     for file in [format!("{name}.m3u8"), format!("{name} (Drift).m3u8")] {
         if theirs.contains(&fold(&file)) {
@@ -341,6 +353,65 @@ mod tests {
     use super::*;
     use crate::engine::fake::FakeEngine;
     use crate::model::{AddRequest, AddSource};
+
+    #[tokio::test]
+    async fn a_slow_refresh_cannot_undo_a_new_proxy() {
+        use crate::library::MemoryMetaStore;
+        use crate::settings::{IpFilterSettings, IpList, JsonFileStore};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("drift-refresh-proxy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}/list", listener.local_addr().unwrap());
+        let list = IpList { id: "a".into(), name: "a".into(), source, enabled: true };
+        let settings = Arc::new(std::sync::Mutex::new(Settings {
+            ip_filter: IpFilterSettings { enabled: true, lists: vec![list] }, ..Default::default()
+        }));
+        let engine = Arc::new(FakeEngine::new());
+        let svc = Service {
+            manager: Arc::new(Manager::new(engine.clone(), Arc::new(MemoryMetaStore::default()), settings.clone())),
+            engine: engine.clone(),
+            net: Arc::new(NetControl::new(engine.clone(), dir.join("ipfilter"))),
+            store: Arc::new(JsonFileStore::new(dir.join("settings.json"))),
+            settings,
+            secrets: Secrets::open(dir.join("secrets.json")),
+            plugins: crate::plugins::Host::at(&dir),
+            data_dir: dir.clone(),
+            off_limits: OffLimits::new(&dir, None, []),
+            changing: Default::default(),
+        };
+        let proxy = "socks5://127.0.0.1:9999";
+        let change = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let mut new = svc.settings.lock().unwrap().clone();
+            new.proxy = Some(proxy.into());
+            new.ip_filter.enabled = false;
+            let save = svc.apply_settings(new);
+            tokio::pin!(save);
+            // Let the save start while the earlier list download still waits for its response.
+            let early = tokio::select! {
+                biased;
+                result = &mut save => Some(result),
+                _ = tokio::task::yield_now() => None,
+            };
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n9.9.9.0/24\n").await.unwrap();
+            match early {
+                Some(result) => result,
+                None => save.await,
+            }.unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (status, ()) = tokio::join!(svc.update_ip_lists(), change);
+            assert_eq!(status.unwrap().active_ranges, 1);
+        }).await.unwrap();
+        assert_eq!(engine.network().proxy.as_deref(), Some(proxy));
+        assert!(engine.network().blocklist_file.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_playlist_of_a_finished_torrent_goes_to_the_folder_it_is_moved_to() {
@@ -374,6 +445,22 @@ mod tests {
         assert_eq!(path, Some(new.join("Album.m3u8")));
         assert_eq!(std::fs::read_dir(&old).unwrap().count(), 0, "nothing is left behind in the old folder");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_playlist_omits_skipped_tracks_but_reserves_their_paths() {
+        let dir = std::env::temp_dir().join(format!("drift-playlist-picks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = FakeEngine::new();
+        let id = engine.add(AddRequest::new(AddSource::Magnet("3".repeat(40)))).await.unwrap();
+        engine.set_content(&id, "Mix", &["1.mp3", "2.mp3", "3.mp3", "Mix.m3u8"], &dir);
+        engine.set_files(&id, vec![0], false).await.unwrap();
+        assert!(write_playlist(&engine, &id).await.unwrap().is_none());
+        engine.set_files(&id, vec![0, 2], false).await.unwrap();
+        let path = write_playlist(&engine, &id).await.unwrap().unwrap();
+        assert_eq!(path, dir.join("Mix (Drift).m3u8"));
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "#EXTM3U\n1.mp3\n3.mp3\n");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

@@ -101,6 +101,7 @@ mod tests {
                 error_detail: None,
                 total_bytes: 100,
                 progress_bytes: progress,
+                received_data: false,
                 uploaded_bytes: 0,
                 down_bps: 0,
                 up_bps: 0,

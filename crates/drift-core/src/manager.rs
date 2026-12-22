@@ -69,7 +69,7 @@ struct State {
     last_tick: Option<Instant>,
     last_save: Instant,
     dirty: bool,
-    /// Torrents seen incomplete since start-up; only those get a finish time when they complete.
+    /// Downloads seen running. A new seed can also prove a transfer between polls via received_data.
     was_incomplete: HashSet<TorrentId>,
     /// Finished torrents waiting to be moved to the `move_on_complete` folder.
     pending_moves: Vec<TorrentId>,
@@ -506,7 +506,13 @@ impl Manager {
         let task = tokio::spawn(async move {
             let (real, known) = loop {
                 // ponytail: a torrent another add brings in during this lookup counts as new; the engine would have to say.
-                let before: HashSet<TorrentId> = me.state.lock().unwrap().lib.keys().cloned().collect();
+                let before: HashSet<TorrentId> = {
+                    let st = me.state.lock().unwrap();
+                    if let Some(a) = st.adding.get(&k) {
+                        req.paused = a.paused;
+                    }
+                    st.lib.keys().cloned().collect()
+                };
                 match me.add(req.clone(), category.clone(), tags.clone()).await {
                     Ok(real) => {
                         let known = real != k && before.contains(&real);
@@ -558,7 +564,8 @@ impl Manager {
             if let Some(real) = pause_now {
                 let _ = me.pause(&real).await;
             }
-            Some(real)
+            // Cancelling a duplicate address must never remove the pre-existing torrent.
+            (!known).then_some(real)
         });
         if let Some(a) = self.state.lock().unwrap().adding.get_mut(&key) {
             a.task = Some(task);
@@ -630,6 +637,20 @@ impl Manager {
         self.stop_many(ids).await
     }
 
+    /// Keep the pending job and its restart record in step. The caller saves once per batch.
+    fn set_waiting_paused(&self, id: &TorrentId, paused: bool) -> bool {
+        let mut st = self.state.lock().unwrap();
+        let Some(a) = st.adding.get_mut(id) else { return false };
+        a.paused = paused;
+        if !paused && a.error.is_some() {
+            a.retry.notify_one();
+        }
+        if let Some(p) = st.lib.get_mut(id).and_then(|m| m.pending.as_mut()) {
+            p.paused = paused;
+        }
+        true
+    }
+
     async fn stop_many(&self, ids: &[TorrentId]) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
@@ -643,16 +664,16 @@ impl Manager {
             let stopped = states.get(id) == Some(&TorrentState::Paused);
             async move { (id, if stopped { Ok(()) } else { self.engine.pause(id).await }) }
         });
+        let mut waiting = false;
         for (id, r) in futures_util::future::join_all(stops).await {
             match r {
                 Ok(()) => paused.push(id),
                 Err(EngineError::NotFound) => {
                     // Still waiting for its details: it is paused as soon as it exists.
-                    match self.state.lock().unwrap().adding.get_mut(id) {
-                        Some(a) => a.paused = true,
-                        None => {
-                            failed.get_or_insert(EngineError::NotFound);
-                        }
+                    if self.set_waiting_paused(id, true) {
+                        waiting = true;
+                    } else {
+                        failed.get_or_insert(EngineError::NotFound);
                     }
                 }
                 Err(e) => {
@@ -660,7 +681,7 @@ impl Manager {
                 }
             }
         }
-        if !paused.is_empty() {
+        if waiting || !paused.is_empty() {
             let mut st = self.state.lock().unwrap();
             for id in paused {
                 st.queued.remove(id);
@@ -685,20 +706,15 @@ impl Manager {
         let in_engine: HashMap<&TorrentId, &TorrentStats> = list.iter().map(|t| (&t.id, t)).collect();
         let limited = self.settings.lock().unwrap().max_active_downloads > 0;
         let (mut released, mut failed) = (Vec::new(), None);
+        let mut waiting = false;
         for id in ids {
             let Some(t) = in_engine.get(id) else {
                 // Still waiting for its details (or failed to get them): nothing to start yet, but a failed one is
                 // tried again.
-                match self.state.lock().unwrap().adding.get_mut(id) {
-                    Some(a) => {
-                        a.paused = false;
-                        if a.error.is_some() {
-                            a.retry.notify_one();
-                        }
-                    }
-                    None => {
-                            failed.get_or_insert(EngineError::NotFound);
-                        }
+                if self.set_waiting_paused(id, false) {
+                    waiting = true;
+                } else {
+                    failed.get_or_insert(EngineError::NotFound);
                 }
                 continue;
             };
@@ -722,6 +738,8 @@ impl Manager {
             self.release(&released);
             // If every slot is busy this immediately pushes the lowest-priority torrent back into the queue.
             self.tick().await?;
+        } else if waiting {
+            self.save(&mut self.state.lock().unwrap());
         }
         failed.map_or(Ok(()), Err)
     }
@@ -864,73 +882,47 @@ impl Manager {
 
     pub async fn remove(&self, id: &TorrentId, delete_files: bool) -> Result<()> {
         let adding = self.state.lock().unwrap().adding.remove(id);
-        if let Some(a) = adding {
-            let mut real = None;
-            if let Some(task) = a.task {
-                task.abort();
-                // Waited for, so nothing is added behind our back after this.
-                if let Ok(Some(r)) = task.await {
-                    real = Some(r);
-                }
+        let mut target = id.clone();
+        let pending = adding.is_some();
+        if let Some(task) = adding.and_then(|a| a.task) {
+            task.abort();
+            if let Ok(Some(real)) = task.await {
+                target = real;
             }
-            let _ = self.engine.remove(id, delete_files).await;
-            if let Some(r) = real.filter(|r| r != id) {
-                let _ = self.engine.remove(&r, delete_files).await;
-            }
-            let mut st = self.state.lock().unwrap();
-            st.lib.remove(id);
-            self.save(&mut st);
-            return Ok(());
         }
-        self.engine.remove(id, delete_files).await?;
+        let result = match self.engine.remove(&target, delete_files).await {
+            Err(EngineError::NotFound) if pending => Ok(()),
+            Err(e) if !matches!(e, EngineError::FilesLeft(_)) => return Err(e),
+            result => result,
+        };
+        // A partial deletion has already removed the session entry.
         let mut st = self.state.lock().unwrap();
-        st.lib.remove(id);
-        st.queued.remove(id);
+        for key in std::iter::once(id).chain((&target != id).then_some(&target)) {
+            st.lib.remove(key);
+            st.queued.remove(key);
+            st.audited.remove(key);
+            st.move_notes.remove(key);
+            st.was_incomplete.remove(key);
+            st.finished.retain(|t| t != key);
+            st.pending_moves.retain(|t| t != key);
+        }
         self.save(&mut st);
-        Ok(())
+        result
     }
 
     pub fn set_category(&self, id: &TorrentId, category: Option<String>) -> Result<()> {
         self.with_meta(id, |m| m.category = category)
     }
 
-    /// Chooses which files of a torrent to download. With `delete_unchecked`, the files that are no longer wanted and
-    /// have something downloaded are deleted from disk too. A file shares its first and last download piece with its
-    /// neighbours, so those pieces are damaged by the delete; the torrent is checked again, which finds and re-fetches
-    /// only them.
+    /// Only the engine can check file ownership while the torrent and its folder are stable.
     pub async fn set_files(&self, id: &TorrentId, selected: Vec<usize>, delete_unchecked: bool) -> Result<()> {
-        // Picking other files changes how much counts as downloaded; that is not data going missing.
-        self.forget_seen(id);
-        if !delete_unchecked {
-            return self.engine.set_files(id, selected).await;
-        }
-        if self.guard_tripped() {
+        if delete_unchecked && self.guard_tripped() {
             return Err(EngineError::Blocked);
         }
-        let before = self.engine.details(id).await?;
-        let keep: HashSet<usize> = selected.iter().copied().collect();
-        self.engine.set_files(id, selected).await?;
-        let base = std::path::Path::new(&before.save_path);
-        let (mut deleted, mut failed) = (false, Vec::new());
-        // Only the files that were wanted until now: ones unticked earlier were kept on purpose. A file that was sized
-        // but has no finished piece yet is deleted too, it only takes up room.
-        for f in before.files.iter().filter(|f| f.selected && !keep.contains(&f.index)) {
-            let rel = std::path::Path::new(&f.path);
-            if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
-                continue;
-            }
-            match std::fs::remove_file(base.join(rel)) {
-                Ok(()) => deleted = true,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => failed.push(format!("{} ({e})", f.path)),
-            }
-        }
-        if deleted {
-            self.engine.recheck(id).await?;
+        self.forget_seen(id);
+        self.engine.set_files(id, selected, delete_unchecked).await?;
+        if delete_unchecked {
             self.tick().await?;
-        }
-        if !failed.is_empty() {
-            return Err(EngineError::Backend(format!("couldn't delete {}", failed.join(", "))));
         }
         Ok(())
     }
@@ -1023,6 +1015,7 @@ impl Manager {
                     error: a.error.clone(),
                     total_bytes: 0,
                     progress_bytes: 0,
+                    received_data: false,
                     uploaded_bytes: 0,
                     down_bps: 0,
                     up_bps: 0,
@@ -1157,14 +1150,16 @@ impl Manager {
                     // A torrent we've never seen that is already paused was paused by its owner (unless the VPN guard holds
                     // everything); keep it that way.
                     let position = next_position(&st.lib);
-                    let finished_at = complete(t).then(now_secs);
+                    let finished_at = (complete(t) && !t.received_data).then(now_secs);
                     let meta = TorrentMeta { position, added_at: now_secs(), user_paused: t.state == TorrentState::Paused && !held, finished_at, ..Default::default() };
                     st.lib.insert(t.id.clone(), meta);
                     structural = true;
                 }
-                if !complete(t) {
+                if t.state == TorrentState::Downloading && !complete(t) {
                     st.was_incomplete.insert(t.id.clone());
-                } else if st.was_incomplete.remove(&t.id) {
+                } else if t.state == TorrentState::Checking {
+                    st.was_incomplete.remove(&t.id);
+                } else if complete(t) && (st.was_incomplete.remove(&t.id) || t.received_data) {
                     let m = st.lib.get_mut(&t.id).expect("inserted above");
                     if m.finished_at.is_none() {
                         m.finished_at = Some(now_secs());
@@ -1586,6 +1581,49 @@ mod tests {
         let v = m.tick().await.unwrap();
         assert_eq!(states(&v), [(1, Seeding), (2, Downloading), (3, Downloading), (4, Queued)]);
         assert_eq!(v.iter().find(|t| t.stats.id == id(1)).unwrap().queue_pos, None, "finished torrents leave the queue");
+    }
+
+    #[tokio::test]
+    async fn pending_pause_and_resume_survive_a_restart() {
+        let (engine, _, settings) = setup(0);
+        let store = Arc::new(MemoryMetaStore::default());
+        let first = Arc::new(Manager::new(engine.clone(), store.clone(), settings.clone()));
+        engine.hold_adds(true);
+        let a = first.add_later(mag(1), None, vec![]).await.unwrap();
+        let b = first.add_later(mag(2), None, vec![]).await.unwrap();
+        first.pause_many(&[a.clone(), b.clone()]).await.unwrap();
+        first.resume(&b).await.unwrap();
+        let second = Arc::new(Manager::new(Arc::new(FakeEngine::new()), store, settings));
+        second.resume_pending().await;
+        until("the pending magnets", || second.state.lock().unwrap().adding.is_empty()).await;
+        assert_eq!(states(&second.tick().await.unwrap()), [(1, TorrentState::Paused), (2, TorrentState::Downloading)]);
+        first.remove(&a, false).await.unwrap();
+        first.remove(&b, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_fast_download_finishes_once_but_a_restored_seed_and_a_recheck_do_not() {
+        let (engine, m, settings) = setup(0);
+        let dest = std::env::temp_dir().join(format!("drift-fast-done-{}", std::process::id()));
+        settings.lock().unwrap().move_on_complete = Some(dest.clone());
+        let fast = m.add(mag(1), None, vec![]).await.unwrap();
+        engine.advance(&fast, 1000);
+        let restored = engine.add(mag(2)).await.unwrap();
+        engine.set_progress(&restored, 1000);
+        engine.force_state(&restored, TorrentState::Seeding);
+        let checked = m.add(mag(3), None, vec![]).await.unwrap();
+        engine.force_state(&checked, TorrentState::Checking);
+        let first = m.tick().await.unwrap();
+        assert!(first[0].finished_at.is_some());
+        assert_eq!(crate::events::completions([], first.iter().map(|v| &v.stats)).len(), 1);
+        engine.set_progress(&checked, 1000);
+        engine.force_state(&checked, TorrentState::Seeding);
+        let next = m.tick().await.unwrap();
+        assert!(crate::events::completions(first.iter().map(|v| &v.stats), next.iter().map(|v| &v.stats)).is_empty());
+        assert_eq!(m.take_finished(), std::slice::from_ref(&fast));
+        m.run_pending_moves().await;
+        assert_eq!(engine.moves_started(), [fast]);
+        let _ = std::fs::remove_dir_all(dest);
     }
 
     #[tokio::test]

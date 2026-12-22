@@ -595,6 +595,23 @@ mod sparse_storage {
         folder.join(format!(".drift-skipped-{}", &hash.as_string()[..12]))
     }
 
+    /// A name alone is insufficient if a different file has taken the store's place.
+    pub fn remove_store(path: &Path) -> std::io::Result<()> {
+        use std::io::Read;
+        let meta = std::fs::symlink_metadata(path)?;
+        if !meta.is_file() {
+            return Err(std::io::Error::other("not a Drift skipped-file store"));
+        }
+        if meta.len() > 0 {
+            let mut signature = [0; 4];
+            File::open(path)?.read_exact(&mut signature)?;
+            if meta.len() < HEADER || u32::from_le_bytes(signature) != MAGIC {
+                return Err(std::io::Error::other("not a Drift skipped-file store"));
+            }
+        }
+        std::fs::remove_file(path)
+    }
+
     /// Whether a file on disk is the nearly empty stub an older Drift left for a skipped file: sparse, and holding no more
     /// than the two download pieces that are shared with its neighbours. A complete file that merely carries the sparse
     /// flag (from that older Drift, or from another client) is not one.
@@ -1936,9 +1953,120 @@ impl RqbitEngine {
         self.session().get(TorrentIdOrHash::Hash(parse_hash(&id.0)?)).ok_or(EngineError::NotFound)
     }
 
+    /// Caller holds the session write lock through deletion. Do not let an add or a move claim
+    /// one of these paths between checking other torrents and unlinking the file.
+    fn deletion(&self, h: &ManagedTorrent, keep: Option<&HashSet<usize>>) -> Result<Deletion> {
+        if is_astray(h) {
+            return Err(EngineError::Backend(ASTRAY.into()));
+        }
+        let folder = h.output_folder().to_path_buf();
+        let picked = h.only_files().map(|p| p.into_iter().collect::<HashSet<_>>());
+        let progress = h.stats().file_progress;
+        let files = h.with_metadata(|m| m.file_infos.iter().enumerate()
+            .filter(|(i, f)| !f.attrs.padding && picked.as_ref().is_none_or(|s| s.contains(i)) && !keep.is_some_and(|s| s.contains(i)))
+            .map(|(i, f)| (f.relative_filename.clone(), f.len, progress.get(i).copied().unwrap_or(0)))
+            .collect::<Vec<_>>()).map_err(backend)?;
+        self.not_our_own(&folder, files.iter().map(|(path, _, _)| path.as_path()))?;
+        let others = self.session().with_torrents(|it| it.filter(|(_, t)| t.info_hash() != h.info_hash())
+            .map(|(_, t)| t.clone()).collect::<Vec<_>>());
+        let mut protected = Vec::new();
+        for other in others {
+            if held_on_share(&other) {
+                continue;
+            }
+            other.with_metadata(|m| {
+                protected.extend(m.file_infos.iter().filter(|f| !f.attrs.padding)
+                    .map(|f| other.output_folder().join(&f.relative_filename)));
+            }).map_err(backend)?;
+        }
+        // An unfinished move may temporarily be absent from the session.
+        for (_, mv) in self.all_notes().into_iter().filter(|(_, mv)| !mv.only_spares) {
+            for path in &mv.torrent.files {
+                protected.push(mv.torrent.output.join(path));
+                protected.push(mv.to.join(path));
+            }
+        }
+        let own_folder = keep.is_none() && folder.file_name().is_some_and(|f| *f == *folder_name(&h.name().unwrap_or_default()));
+        Ok(Deletion {
+            #[cfg(windows)]
+            store: keep.is_none().then(|| sparse_storage::skipped_store(&folder, &h.info_hash())),
+            folder, files, protected, own_folder,
+        })
+    }
+
     fn apply_limits(session: &Session, l: Limits) {
         session.ratelimits.set_download_bps(l.down_bps.and_then(NonZeroU32::new));
         session.ratelimits.set_upload_bps(l.up_bps.and_then(NonZeroU32::new));
+    }
+}
+
+struct Deletion {
+    folder: PathBuf,
+    files: Vec<(PathBuf, u64, u64)>,
+    protected: Vec<PathBuf>,
+    own_folder: bool,
+    #[cfg(windows)]
+    store: Option<PathBuf>,
+}
+
+impl Deletion {
+    /// Returns whether any pieces need repairing and the paths that could not safely be deleted.
+    fn run(self) -> (bool, Vec<String>) {
+        let protected: HashSet<_> = self.protected.iter().map(|p| real(p)).collect();
+        let root = real(&self.folder);
+        let mut left = Vec::new();
+        let mut deleted = false;
+        for (rel, size, progress) in self.files {
+            let path = self.folder.join(&rel);
+            let remove = || -> std::io::Result<()> {
+                let meta = std::fs::symlink_metadata(&path)?;
+                let actual = real(&path);
+                if protected.contains(&actual) {
+                    return Err(std::io::Error::other("used by another torrent"));
+                }
+                let unverified = progress == 0 && meta.len() > 0;
+                // Untouched sparse reservations have a logical size but occupy no data blocks.
+                #[cfg(windows)]
+                let unverified = unverified && (meta.len() != size || fsmove::sparse::allocated_bytes(&path) != 0);
+                #[cfg(unix)]
+                let unverified = unverified && (meta.len() != size || std::os::unix::fs::MetadataExt::blocks(&meta) != 0);
+                if !plain_relative(&rel) || !actual.starts_with(&root) || !meta.is_file() || meta.len() > size || meta.len() < progress {
+                    return Err(std::io::Error::other("could not confirm this file belongs to the torrent"));
+                }
+                // A short reservation may occupy real clusters even before the first piece arrives.
+                if unverified && (meta.len() != size || size > 1024 * 1024 || std::fs::read(&path)?.iter().any(|&b| b != 0)) {
+                    return Err(std::io::Error::other("no verified data for this file"));
+                }
+                std::fs::remove_file(&path)
+            };
+            match remove() {
+                Ok(()) => {
+                    deleted = true;
+                    let mut parent = path;
+                    while parent.pop() && parent != self.folder && parent.starts_with(&self.folder) {
+                        if !std::fs::symlink_metadata(&parent).is_ok_and(|m| m.is_dir()) || std::fs::remove_dir(&parent).is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => left.push(format!("{} ({e})", path.display())),
+            }
+        }
+        #[cfg(windows)]
+        if let Some(path) = self.store {
+            if !protected.contains(&real(&path)) {
+                if let Err(e) = sparse_storage::remove_store(&path) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        left.push(format!("{} ({e})", path.display()));
+                    }
+                }
+            }
+        }
+        if self.own_folder && std::fs::symlink_metadata(&self.folder).is_ok_and(|m| m.is_dir()) {
+            let _ = std::fs::remove_dir(self.folder);
+        }
+        (deleted, left)
     }
 }
 
@@ -2064,6 +2192,7 @@ fn stats_from(h: &ManagedTorrent, s: &librqbit::TorrentStats) -> TorrentStats {
         error_detail: astray.map(str::to_string).or_else(|| s.error.clone()),
         total_bytes: s.total_bytes,
         progress_bytes,
+        received_data: s.live.as_ref().is_some_and(|l| l.snapshot.downloaded_and_checked_bytes > 0),
         uploaded_bytes: s.uploaded_bytes,
         down_bps,
         up_bps,
@@ -2242,12 +2371,12 @@ impl TorrentEngine for RqbitEngine {
         if delete_files && !held_on_share(&*self.handle(id)?) {
             self.delete_spares(id).await?;
         }
-        let _same_session = self.rebuild.read().await;
+        let _same_session = self.rebuild.write().await;
         let h = self.handle(id)?;
-        let (hash, folder) = (h.info_hash(), h.output_folder().to_path_buf());
-        // Deleting would open the share: what an older Drift may have written there stays.
-        let delete_files = delete_files && !held_on_share(&h);
-        self.session().delete(TorrentIdOrHash::Hash(hash), delete_files).await.map_err(backend)?;
+        let hash = h.info_hash();
+        let deletion = (delete_files && !held_on_share(&h)).then(|| self.deletion(&h, None)).transpose()?;
+        // The library's delete-files option unlinks every metadata path and only logs failures.
+        self.session().delete(TorrentIdOrHash::Hash(hash), false).await.map_err(backend)?;
         #[cfg(windows)]
         self.link.lock().unwrap().forget(&hash);
         // A move that ended but whose note could not be deleted must not bring it back at the next start. One about originals
@@ -2255,14 +2384,15 @@ impl TorrentEngine for RqbitEngine {
         if let (Some(dir), None) = (self.persistence_dir(), self.spares_note(id)) {
             Move::drop_file(&move_file(&dir, &hash.as_string()));
         }
-        // The hidden file that held the bytes of the files you didn't pick goes with the rest, and so does the folder if
-        // that leaves it empty (it was what kept the folder from being removed).
-        #[cfg(windows)]
-        if delete_files && std::fs::remove_file(sparse_storage::skipped_store(&folder, &hash)).is_ok() {
-            let _ = std::fs::remove_dir(&folder);
+        if delete_files && deletion.is_none() {
+            return Err(EngineError::FilesLeft(h.output_folder().display().to_string()));
         }
-        #[cfg(not(windows))]
-        let _ = (hash, folder);
+        if let Some(plan) = deletion {
+            let (_, left) = tokio::task::spawn_blocking(move || plan.run()).await.map_err(|e| EngineError::FilesLeft(e.to_string()))?;
+            if !left.is_empty() {
+                return Err(EngineError::FilesLeft(left.join("\n")));
+            }
+        }
         Ok(())
     }
 
@@ -2398,10 +2528,11 @@ impl TorrentEngine for RqbitEngine {
         result.map(drop).map_err(|e| failed(e.error))
     }
 
-    async fn set_files(&self, id: &TorrentId, selected: Vec<usize>) -> Result<()> {
-        let _same_session = self.rebuild.read().await;
+    async fn set_files(&self, id: &TorrentId, selected: Vec<usize>, delete_unchecked: bool) -> Result<()> {
+        let _same_session = self.rebuild.write().await;
         let h = self.handle(id)?;
         let set: HashSet<usize> = selected.into_iter().collect();
+        let deletion = delete_unchecked.then(|| self.deletion(&h, Some(&set))).transpose()?;
         // The storage hears first: files that are picked now get the bytes it kept for them written into the real file
         // before the torrent starts to want them.
         #[cfg(windows)]
@@ -2413,7 +2544,17 @@ impl TorrentEngine for RqbitEngine {
                 self.link.lock().unwrap().set_picks(&h.info_hash(), &now.into_iter().collect());
             }
         }
-        r
+        r?;
+        if let Some(plan) = deletion {
+            let (deleted, left) = tokio::task::spawn_blocking(move || plan.run()).await.map_err(backend)?;
+            if deleted {
+                self.session().recheck(&h).map_err(backend)?;
+            }
+            if !left.is_empty() {
+                return Err(EngineError::Backend(format!("couldn't delete {}", left.join("\n"))));
+            }
+        }
+        Ok(())
     }
 
     async fn set_torrent_limits(&self, id: &TorrentId, limits: Limits) -> Result<()> {
@@ -2531,6 +2672,103 @@ mod tests {
         (0..3 * 1024 * 1024u32).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect()
     }
 
+    #[tokio::test]
+    async fn removing_a_torrent_preserves_a_file_created_in_a_skipped_slot() {
+        let root = scratch("remove-skipped");
+        let seed = root.join("seed/pair");
+        let dl = root.join("dl");
+        std::fs::create_dir_all(&seed).unwrap();
+        for name in ["a.bin", "b.bin"] {
+            std::fs::write(seed.join(name), vec![7; 32768]).unwrap();
+        }
+        let bytes = create_torrent(&seed, CreateTorrentOptions { piece_length: Some(16384), ..Default::default() }, &BlockingSpawner::new(1)).await.unwrap().as_bytes().unwrap();
+        let engine = RqbitEngine::new(engine_cfg(&dl, None)).await.unwrap();
+        let mut req = AddRequest::new(AddSource::FileBytes(bytes.to_vec()));
+        req.only_files = Some(vec![0]);
+        let id = engine.add(req).await.unwrap();
+        let details = engine.details(&id).await.unwrap();
+        let skipped = dl.join("pair").join(&details.files.iter().find(|f| !f.selected).unwrap().path);
+        for _ in 0..200 {
+            if engine.list().await.unwrap()[0].state == TorrentState::Downloading {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        std::fs::create_dir_all(skipped.parent().unwrap()).unwrap();
+        std::fs::write(&skipped, b"personal document").unwrap();
+        engine.remove(&id, true).await.unwrap();
+        assert_eq!(std::fs::read(skipped).unwrap(), b"personal document");
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn removing_a_torrent_preserves_files_another_torrent_uses() {
+        let root = scratch("remove-shared");
+        let file = root.join("data.bin");
+        std::fs::write(&file, payload()).unwrap();
+        let engine = RqbitEngine::new(engine_cfg(&root, None)).await.unwrap();
+        let mut ids = Vec::new();
+        for size in [16384, 32768] {
+            let bytes = create_torrent(&file, CreateTorrentOptions { piece_length: Some(size), ..Default::default() }, &BlockingSpawner::new(1)).await.unwrap().as_bytes().unwrap();
+            let id = engine.add(AddRequest::new(AddSource::FileBytes(bytes.to_vec()))).await.unwrap();
+            assert_eq!(state_after(&engine, &id, 20).await.0, TorrentState::Seeding);
+            ids.push(id);
+        }
+        assert_ne!(ids[0], ids[1]);
+        assert!(!engine.details(&ids[0]).await.unwrap().stats.received_data, "checking existing data did not download it");
+        let result = engine.remove(&ids[0], true).await;
+        assert_eq!(std::fs::read(&file).unwrap(), payload());
+        assert!(result.unwrap_err().to_string().contains("data.bin"));
+        assert_eq!(engine.list().await.unwrap().len(), 1);
+        engine.remove(&ids[1], true).await.unwrap();
+        assert!(!file.exists());
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn deselecting_a_shared_file_keeps_the_other_torrents_copy() {
+        let root = scratch("shared-deselect");
+        let (_, engine, album) = saved_album(&root).await;
+        let folder = root.join("dl/album");
+        let shared = folder.join("a.bin");
+        let bytes = create_torrent(&shared, CreateTorrentOptions::default(), &BlockingSpawner::new(1)).await.unwrap().as_bytes().unwrap();
+        let mut req = AddRequest::new(AddSource::FileBytes(bytes.to_vec()));
+        req.output_dir = Some(folder);
+        let other = engine.add(req).await.unwrap();
+        assert_eq!(state_after(&engine, &other, 20).await.0, TorrentState::Seeding);
+        let keep = engine.details(&album).await.unwrap().files.into_iter().find(|f| f.path == "b.bin").unwrap().index;
+        let err = engine.set_files(&album, vec![keep], true).await.unwrap_err();
+        assert!(err.to_string().contains("a.bin"));
+        assert_eq!(std::fs::read(shared).unwrap(), payload());
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn locked_files_are_reported_even_after_the_torrent_is_removed() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = scratch("remove-locked");
+        let (_, engine, id) = saved_album(&root).await;
+        let locked = root.join("dl/album/b.bin");
+        let guard = std::fs::OpenOptions::new().read(true).share_mode(3).open(&locked).unwrap();
+        let engine = Arc::new(engine);
+        let manager = crate::manager::Manager::new(engine.clone(), Arc::new(crate::library::MemoryMetaStore::default()), Default::default());
+        manager.tick().await.unwrap();
+        let err = crate::errors::ApiError::from(manager.remove(&id, true).await.unwrap_err());
+        assert_eq!(err.code, "files_left");
+        assert!(err.detail.unwrap().contains("b.bin"));
+        assert!(locked.exists() && !root.join("dl/album/a.bin").exists());
+        assert!(manager.snapshot().await.unwrap().is_empty());
+        assert!(matches!(manager.set_category(&id, None), Err(EngineError::NotFound)));
+        drop(guard);
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// A real seeder session and our engine, talking over loopback: no internet, no DHT, no trackers.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn downloads_a_torrent_from_a_loopback_peer() {
@@ -2589,6 +2827,7 @@ mod tests {
         let d = engine.details(&id).await.unwrap();
         assert_eq!(d.files.len(), 1);
         assert!(d.files[0].selected);
+        assert!(d.stats.received_data, "a download between polls must be distinguishable from restoring a seed");
 
         engine.pause(&id).await.unwrap();
         assert_eq!(engine.details(&id).await.unwrap().stats.state, TorrentState::Paused);
@@ -2663,7 +2902,7 @@ mod tests {
         assert!(!d.save_path.is_empty());
 
         // Then widen the selection while the torrent is live.
-        engine.set_files(&id, vec![0, 1]).await.unwrap();
+        engine.set_files(&id, vec![0, 1], false).await.unwrap();
         let d = wait_for("both files complete", Box::new(|d| d.files.iter().all(|f| f.progress_bytes == f.size))).await;
         assert!(d.files.iter().all(|f| f.selected));
         assert_eq!(d.stats.state, TorrentState::Seeding);
@@ -3117,7 +3356,7 @@ mod tests {
             leech.stop().await;
         }
 
-        engine.set_files(&id, vec![0, 1, 2]).await.unwrap();
+        engine.set_files(&id, vec![0, 1, 2], false).await.unwrap();
         // The check forgot the peers; a second seeder dials in so the rest of the file can come.
         let dl_port = engine.network_status().await.unwrap().listen_port.expect("downloader listens");
         let dialer = Session::new_with_opts(seed_dir.clone(), SessionOptions { dht: None, disable_local_service_discovery: true, listen: Some(ListenerOptions { listen_addr: loopback, ..Default::default() }), ..Default::default() }).await.unwrap();
@@ -3784,7 +4023,7 @@ mod tests {
         assert!(tokio::time::timeout(soon, engine.add(add())).await.is_err(), "add");
         assert!(tokio::time::timeout(soon, engine.recheck(&id)).await.is_err(), "recheck");
         assert!(tokio::time::timeout(soon, engine.relocate(&id, &root.join("done"))).await.is_err(), "move");
-        assert!(tokio::time::timeout(soon, engine.set_files(&id, vec![0])).await.is_err(), "files");
+        assert!(tokio::time::timeout(soon, engine.set_files(&id, vec![0], false)).await.is_err(), "files");
         assert!(tokio::time::timeout(soon, engine.remove(&id, false)).await.is_err(), "remove");
         drop(rebuilding);
         engine.add(add()).await.unwrap();
@@ -3881,7 +4120,7 @@ mod tests {
         let root = scratch("turns-up");
         let (_, engine, id) = saved_album(&root).await;
         let (from, to) = (root.join("dl/album"), root.join("done/album"));
-        engine.set_files(&id, vec![0]).await.unwrap();
+        engine.set_files(&id, vec![0], false).await.unwrap();
         std::fs::remove_file(from.join("b.bin")).unwrap();
         // Copied, not renamed, which gives the other file time to turn up.
         let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(from.join("a.bin")).unwrap();

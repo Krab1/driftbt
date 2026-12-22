@@ -8,7 +8,7 @@ use crate::guard::adapters;
 use crate::manager::{GuardStatus, Manager, SharedSettings};
 use crate::model::{AddRequest, AddSource, TorrentId};
 use crate::plugins::{Action, Host};
-use crate::netctl::{NetControl, Refresh};
+use crate::netctl::Refresh;
 use crate::watch;
 
 /// What the watch folder did with a file.
@@ -122,19 +122,12 @@ pub async fn vpn_guard(manager: Arc<Manager>, settings: SharedSettings, on_chang
     }
 }
 
-pub fn unix_now() -> u64 {
-    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
 /// A little after start and then every 6 hours: refresh IP lists older than a week.
-pub async fn ip_filter_refresh(net: Arc<NetControl>, settings: SharedSettings) {
+pub async fn ip_filter_refresh(svc: Arc<crate::service::Service>) {
     tokio::time::sleep(Duration::from_secs(20)).await;
     loop {
-        let s = settings.lock().unwrap().clone();
-        if s.ip_filter.enabled {
-            if let Err(e) = net.apply(&s, Refresh::IfDue, unix_now()).await {
-                eprintln!("ip list refresh failed: {e}");
-            }
+        if let Err(e) = svc.refresh_ip_lists(Refresh::IfDue).await {
+            eprintln!("ip list refresh failed: {}", e.message);
         }
         tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
     }

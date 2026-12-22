@@ -62,7 +62,7 @@ impl From<ApiError> for HttpError {
         let status = match e.code {
             "not_found" => StatusCode::NOT_FOUND,
             "invalid_input" | "no_playlist" | "no_media" | "search" | "no_sources" | "plugin" | "registry_off" => StatusCode::BAD_REQUEST,
-            "blocked" => StatusCode::CONFLICT,
+            "blocked" | "files_left" => StatusCode::CONFLICT,
             "timeout" => StatusCode::GATEWAY_TIMEOUT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
