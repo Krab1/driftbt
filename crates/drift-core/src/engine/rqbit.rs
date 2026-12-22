@@ -20,7 +20,7 @@ use librqbit::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{EngineError, OpenFile, Result, TorrentEngine};
+use super::{EngineError, OpenFile, Result, TorrentEngine, ASTRAY};
 use crate::errors::plain_error;
 use crate::fsmove::{self, Settled, Side};
 use crate::model::*;
@@ -134,6 +134,46 @@ fn move_file(persistence_dir: &Path, hash: &str) -> PathBuf {
 /// hidden stream there.)
 fn plain_relative(p: &Path) -> bool {
     p.components().all(|c| matches!(c, std::path::Component::Normal(s) if !cfg!(windows) || !s.to_string_lossy().contains(':')))
+}
+
+/// Whether a torrent's saved folder is one its name led to, outside the folder the user chose. Before 0.1.58 a name could do
+/// that: with `..`, or by being a share (`\\host\share`), which Windows signs in to as soon as it is looked at. A share the
+/// user chose is no such thing. New folders never have a `..` (see `without_dots`).
+fn led_astray(folder: &Path, name: impl FnOnce() -> Option<String>) -> bool {
+    use std::path::Component;
+    if folder.components().any(|c| c == Component::ParentDir) {
+        return true;
+    }
+    let share = matches!(folder.components().next(), Some(Component::Prefix(p)) if !matches!(p.kind(), std::path::Prefix::Disk(_)));
+    share
+        && name().is_some_and(|name| {
+            // What `folder_name` made of a name then, and the name as it is, which librqbit used when it chose the folder. As
+            // both start with `\\`, joining them to the save folder gave just them.
+            let then: String = name.chars().map(|c| if r#"/:*?"<>|"#.contains(c) || c.is_control() { '_' } else { c }).collect();
+            let then = then.trim().trim_end_matches('.').trim();
+            folder == Path::new(then) || folder == Path::new(&name)
+        })
+}
+
+/// A folder the user typed with `..` in it, written without.
+// ponytail: goes by the text alone, so off Windows a `..` after a link means the folder the link is in.
+fn without_dots(folder: &Path) -> PathBuf {
+    use std::path::Component;
+    if !folder.components().any(|c| c == Component::ParentDir) {
+        return folder.to_path_buf();
+    }
+    let mut clean = PathBuf::new();
+    for c in std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf()).components() {
+        match c {
+            Component::ParentDir => drop(clean.pop()),
+            c => clean.push(c),
+        }
+    }
+    clean
+}
+
+fn is_astray(h: &ManagedTorrent) -> bool {
+    led_astray(h.output_folder(), || h.name())
 }
 
 /// Whether any of `files` in `folder` would be in `own`. That is where the torrent list and the notes on moves are, which the
@@ -715,6 +755,8 @@ mod sparse_storage {
             if self.folder.get().is_none() {
                 let session = self.link.get()?;
                 let handle = session.get(TorrentIdOrHash::Hash(self.hash)).context("the torrent is not in the session")?;
+                // Not even looked at: everything here gets its paths from this.
+                anyhow::ensure!(!super::is_astray(&handle), super::ASTRAY);
                 let _ = self.folder.set(handle.output_folder().to_path_buf());
             }
             Ok(self.folder.get().context("no folder")?)
@@ -1274,7 +1316,12 @@ fn session_options(cfg: &RqbitConfig) -> SessionOptions {
     }
     let held = cfg.held;
     opts.on_restore = Some(Arc::new(move |torrent, opts| {
-        opts.paused |= held;
+        let name = || match torrent {
+            AddTorrent::TorrentFileBytes(b) => librqbit::torrent_from_bytes(b).ok().and_then(|t| Some(t.info.data.validate().ok()?.name()?.into_owned())),
+            AddTorrent::Url(_) => None,
+        };
+        // An astray one is shown as failed (see `stats_from`); its storage refuses to touch the files.
+        opts.paused |= held || opts.output_folder.as_deref().is_some_and(|f| led_astray(Path::new(f), name));
         if held && matches!(torrent, AddTorrent::Url(_)) {
             // Its .torrent file is gone, so librqbit would ask the network for it, paused or not.
             eprintln!("a saved torrent without its .torrent file is left out until the next start without the VPN guard's hold");
@@ -1517,7 +1564,7 @@ impl RqbitEngine {
         Ok(Saved {
             hash: h.info_hash().as_string(),
             torrent: base64::prelude::BASE64_STANDARD.encode(bytes),
-            paused: stats_of(&h).state == TorrentState::Paused,
+            paused: stats_of(&h).state == TorrentState::Paused || is_astray(&h),
             only_files: h.only_files(),
             limits: h.ratelimits(),
             output: h.output_folder().to_path_buf(),
@@ -1659,7 +1706,9 @@ fn stats_of(h: &ManagedTorrent) -> TorrentStats {
 
 /// `s` is what `h.stats()` gave: asking is not free (it copies the progress of every file), so it is asked once.
 fn stats_from(h: &ManagedTorrent, s: &librqbit::TorrentStats) -> TorrentStats {
+    let astray = is_astray(h).then_some(ASTRAY);
     let state = match s.state {
+        _ if astray.is_some() => TorrentState::Error,
         TorrentStatsState::Initializing { paused: true } => TorrentState::Paused,
         TorrentStatsState::Initializing { paused: false } => TorrentState::Checking,
         TorrentStatsState::Live if s.finished => TorrentState::Seeding,
@@ -1688,8 +1737,8 @@ fn stats_from(h: &ManagedTorrent, s: &librqbit::TorrentStats) -> TorrentStats {
         name: h.name().unwrap_or_else(|| id.0.clone()),
         id,
         state,
-        error: plain_error(s.error.as_deref()),
-        error_detail: s.error.clone(),
+        error: plain_error(astray.or(s.error.as_deref())),
+        error_detail: astray.map(str::to_string).or_else(|| s.error.clone()),
         total_bytes: s.total_bytes,
         progress_bytes,
         uploaded_bytes: s.uploaded_bytes,
@@ -1722,7 +1771,7 @@ impl TorrentEngine for RqbitEngine {
             _ => None,
         });
         // Never left to librqbit: the folder it picks for a nameless torrent comes from a file name and can be `..`.
-        let base = req.output_dir.clone().unwrap_or_else(|| self.cfg.lock().unwrap().output_dir.clone());
+        let base = without_dots(&req.output_dir.clone().unwrap_or_else(|| self.cfg.lock().unwrap().output_dir.clone()));
         // A magnet nobody answers yet ends in `Timeout`, and the manager asks again: librqbit's own wait has no end
         // and never goes back to a peer that failed once.
         let asked = self.session();
@@ -1833,6 +1882,9 @@ impl TorrentEngine for RqbitEngine {
 
     async fn resume(&self, id: &TorrentId) -> Result<()> {
         let h = self.handle(id)?;
+        if is_astray(&h) {
+            return Err(EngineError::Backend(ASTRAY.into()));
+        }
         self.session().unpause(&h).await.map_err(backend)
     }
 
@@ -1860,7 +1912,11 @@ impl TorrentEngine for RqbitEngine {
 
     async fn recheck(&self, id: &TorrentId) -> Result<()> {
         let _same_session = self.rebuild.read().await;
-        self.session().recheck(&self.handle(id)?).map_err(backend)
+        let h = self.handle(id)?;
+        if is_astray(&h) {
+            return Err(EngineError::Backend(ASTRAY.into()));
+        }
+        self.session().recheck(&h).map_err(backend)
     }
 
     async fn relocate(&self, id: &TorrentId, dest: &Path) -> Result<()> {
@@ -1871,15 +1927,19 @@ impl TorrentEngine for RqbitEngine {
         let (hash, name) = (h.info_hash(), h.name().unwrap_or_default());
         // A single file that already sits in a folder of its own stays in one at the new place.
         let nested = saved.files.len() == 1 && saved.output.file_name().is_some_and(|f| *f == *folder_name(&name));
-        let to = torrent_folder(dest, &name, saved.files.len(), nested);
+        let to = torrent_folder(&without_dots(dest), &name, saved.files.len(), nested);
         // Also the same folder written another way.
-        if saved.output == to || std::fs::canonicalize(&saved.output).is_ok_and(|a| std::fs::canonicalize(&to).is_ok_and(|b| a == b)) {
+        let same = saved.output == to || std::fs::canonicalize(&saved.output).is_ok_and(|a| std::fs::canonicalize(&to).is_ok_and(|b| a == b));
+        // A held torrent whose folder turns out to be the one the user chooses: the files stay, it is added again there.
+        if same && !is_astray(&h) {
             return Ok(());
         }
         self.not_our_own(&to, saved.files.iter().map(PathBuf::as_path))?;
         let failed = |e: std::io::Error| EngineError::Backend(e.to_string());
         // Everything that can refuse the move comes before it is written down: from then on what is in `to` is ours.
-        fsmove::check_free(&to, &saved.files).map_err(failed)?;
+        if !same {
+            fsmove::check_free(&to, &saved.files).map_err(failed)?;
+        }
         // Nothing may be written any more once the files are listed. (Refused if it isn't running, which is as good.)
         let session = self.session();
         let _ = session.pause(&h).await;
@@ -1893,7 +1953,7 @@ impl TorrentEngine for RqbitEngine {
         // The hidden file with the bytes of the files you didn't pick goes along. One already there is from an old copy of
         // this torrent.
         #[cfg(windows)]
-        {
+        if !same {
             match std::fs::remove_file(sparse_storage::skipped_store(&to, &hash)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return carry_on(failed(e)).await,
                 _ => saved.files.push(sparse_storage::skipped_store(Path::new(""), &hash)),
@@ -1901,6 +1961,7 @@ impl TorrentEngine for RqbitEngine {
         }
         let from = saved.output.clone();
         let files = match fsmove::present(&from, &saved.files) {
+            Ok(_) if same => Vec::new(),
             Ok(f) => f,
             Err(e) => return carry_on(failed(e)).await,
         };
@@ -3759,6 +3820,103 @@ mod tests {
         (req.output_dir, req.patience) = (Some(root.clone()), Duration::from_secs(1));
         assert!(matches!(engine.add(req).await, Err(EngineError::Timeout)));
         assert!(engine.list().await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_folder_the_torrents_name_led_to_is_astray() {
+        let astray = |folder: &str, name: &str| led_astray(Path::new(folder), || Some(name.to_string()));
+        assert!(astray(r"E:\dl\..\..\x", r"..\..\x"));
+        assert!(astray(r"E:\dl\..", "whatever"));
+        assert!(astray(r"\\evil\share\x", r"\\evil\share\x"));
+        assert!(astray(r"\\evil\share", r"\\evil\share "), "as it was cleaned then");
+        assert!(astray(r"\\evil\a_b", r"\\evil\a:b"));
+        // Shares the user chose, whatever the torrent is called.
+        assert!(!astray(r"\\nas\media\Album", "Album"));
+        assert!(!astray(r"\\nas\media", "one file.bin"));
+        assert!(!astray(r"\\nas\media\__evil_share", r"\\evil\share"));
+        assert!(!astray(r"E:\dl\a\b", r"a\b"));
+        assert!(!astray(r"E:\dl\..name", "..name"));
+        assert!(!led_astray(Path::new(r"\\nas\media"), || None));
+    }
+
+    /// A torrent whose folder was led astray before 0.1.58 is in the list, and nothing is done with its files until the
+    /// user moves them.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_torrent_saved_outside_the_save_folder_is_held_at_the_start() {
+        let root = scratch("astray");
+        let (cfg, engine, id) = saved_album(&root).await;
+        engine.shutdown().await;
+        drop(engine);
+        let list = root.join("state/session.json");
+        let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+        let entry = saved["torrents"].as_object_mut().unwrap().values_mut().next().unwrap();
+        assert_eq!(entry["is_paused"], false);
+        entry["output_folder"] = root.join("dl/x/../album").to_string_lossy().into_owned().into();
+        std::fs::write(&list, saved.to_string()).unwrap();
+        // Any look at the files would create or change something: one is too long, the other not there.
+        let (a, b) = (root.join("dl/album/a.bin"), root.join("dl/album/b.bin"));
+        std::fs::rename(&b, root.join("b.bin")).unwrap();
+        let mut longer = payload();
+        longer.extend(b"more");
+        std::fs::write(&a, &longer).unwrap();
+
+        let engine = RqbitEngine::new(cfg).await.unwrap();
+        for _ in 0..20 {
+            let t = engine.list().await.unwrap().remove(0);
+            assert_eq!((t.state, t.error_detail.as_deref()), (TorrentState::Error, Some(ASTRAY)));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(engine.resume(&id).await.is_err_and(|e| e.to_string().contains(ASTRAY)));
+        assert!(engine.recheck(&id).await.is_err_and(|e| e.to_string().contains(ASTRAY)));
+        assert_eq!(std::fs::read(&a).unwrap(), longer);
+        assert!(!b.exists());
+
+        // The way out: the files go to a folder the user chooses.
+        std::fs::write(&a, payload()).unwrap();
+        std::fs::rename(root.join("b.bin"), &b).unwrap();
+        engine.relocate(&id, &root.join("done")).await.unwrap();
+        assert_eq!(engine.list().await.unwrap()[0].state, TorrentState::Paused);
+        engine.resume(&id).await.unwrap();
+        assert_album_in(&engine, &id, &root, &root.join("done/album")).await;
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The folder of a held torrent can be the very one the user wants, only written with `..`: choosing it is enough.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn moving_a_held_torrent_to_where_it_is_lets_it_go() {
+        let root = scratch("astray-same");
+        let (cfg, engine, id) = saved_album(&root).await;
+        engine.shutdown().await;
+        drop(engine);
+        let list = root.join("state/session.json");
+        let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&list).unwrap()).unwrap();
+        saved["torrents"].as_object_mut().unwrap().values_mut().next().unwrap()["output_folder"] = root.join("dl/x/../album").to_string_lossy().into_owned().into();
+        std::fs::write(&list, saved.to_string()).unwrap();
+        let engine = RqbitEngine::new(cfg).await.unwrap();
+        engine.relocate(&id, &root.join("dl")).await.unwrap();
+        engine.resume(&id).await.unwrap();
+        assert_album_in(&engine, &id, &root, &root.join("dl/album")).await;
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A `..` the user typed in a folder must not look like one a torrent's name put there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_folder_with_dots_is_saved_without_them() {
+        let root = scratch("typed-dots");
+        let s = seeder(&root, None).await;
+        std::fs::create_dir_all(root.join("dl/x")).unwrap();
+        let engine = RqbitEngine::new(engine_cfg(&root.join("dl/x/../y"), None)).await.unwrap();
+        let mut req = AddRequest::new(AddSource::FileBytes(s.torrent.clone()));
+        req.paused = true;
+        let id = engine.add(req).await.unwrap();
+        assert_eq!(engine.details(&id).await.unwrap().save_path, root.join("dl").join("y").to_string_lossy());
+        engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&root);
     }
 

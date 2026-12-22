@@ -17,6 +17,8 @@ pub fn plain_error(raw: Option<&str>) -> Option<String> {
         "The download folder can't be found. Reconnect the drive or choose another folder."
     } else if code(206) || l.contains("path too long") || l.contains("filename too long") {
         "A file path in this torrent is too long for Windows. Choose a shorter download folder."
+    } else if raw.contains(crate::engine::ASTRAY) {
+        "This torrent was saved outside your download folder, so Drift holds it. Use Move files to choose a folder for it, or remove it."
     } else {
         "Something went wrong with this torrent. Try resuming it."
     };
@@ -74,6 +76,9 @@ impl From<crate::engine::EngineError> for ApiError {
                 }
                 if raw.contains(crate::engine::OWN_FOLDER) {
                     return Self::new("engine", "Drift keeps its own data in that folder. Choose another one.").with_detail(raw);
+                }
+                if raw.contains(crate::engine::ASTRAY) {
+                    return Self::new("engine", &plain_error(Some(&raw)).unwrap_or_default()).with_detail(raw);
                 }
                 // Without a proxy there is always local discovery to ask, so this only comes up with one.
                 if raw.contains("no known way to resolve peers") {
