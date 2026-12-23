@@ -7,6 +7,13 @@ export interface FileLike {
   progress_bytes?: number;
 }
 
+/** Keep the dialog's file list and the request tied to the same selection, even if details refresh. */
+export function fileDrop(id: string, files: (FileLike & { progress_bytes: number })[], selected: ReadonlySet<number>, next: Set<number>) {
+  const dropped = files.filter((f) => selected.has(f.index) && !next.has(f.index) && f.progress_bytes > 0);
+  if (!dropped.length) return null;
+  return { id, next, files: dropped, confirmation: { expected: [...selected], confirmed: dropped.map((f) => f.index) } };
+}
+
 export interface TreeNode {
   name: string;
   /** Unique within the tree: folder path or file path. */

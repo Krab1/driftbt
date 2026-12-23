@@ -389,9 +389,17 @@ export function createMockApi(count = 40): Api {
       order.splice(j, 0, id);
       applyQueue();
     },
-    setFiles: async (id, selected) => {
-      find(id);
-      selection.set(id, new Set(selected));
+    setFiles: async (id, selected, confirmation) => {
+      const t = find(id);
+      const next = new Set(selected);
+      if (confirmation) {
+        const current = selection.get(id) ?? new Set(filesFor(t, undefined).map((f) => f.index));
+        const { expected, confirmed } = confirmation;
+        if (!confirmed.length || current.size !== expected.length || expected.some((i) => !current.has(i)) || confirmed.some((i) => !current.has(i) || next.has(i))) {
+          fail("selection_changed", "The file selection changed. Review the files and try again.");
+        }
+      }
+      selection.set(id, next);
     },
     watchDetails: async (id, part = "summary") => {
       watched = id;

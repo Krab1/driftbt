@@ -16,6 +16,8 @@ pub struct FakeEngine {
     /// Test hook: `add` fails with this text.
     fail_adds: Mutex<Option<String>>,
     fail_moves: Mutex<Option<String>>,
+    #[cfg(test)]
+    pub(crate) reject_network: std::sync::atomic::AtomicBool,
     /// Test hook: this many adds end in `Timeout` first.
     time_out_adds: std::sync::atomic::AtomicUsize,
     /// Test hook: while set, `relocate` waits (a long copy).
@@ -423,10 +425,13 @@ impl TorrentEngine for FakeEngine {
         Ok(())
     }
 
-    async fn set_files(&self, id: &TorrentId, selected: Vec<usize>, delete_unchecked: bool) -> Result<()> {
+    async fn set_files(&self, id: &TorrentId, selected: Vec<usize>, confirmation: Option<super::FileDeletion>) -> Result<()> {
         let mut g = self.inner.lock().unwrap();
         let e = g.torrents.get_mut(id).ok_or(EngineError::NotFound)?;
-        let repair = delete_unchecked && e.files.iter().any(|f| f.selected && !selected.contains(&f.index));
+        let repair = confirmation.is_some();
+        if let Some(c) = confirmation {
+            c.validate(e.files.iter().filter(|f| f.selected).map(|f| f.index), &selected.iter().copied().collect())?;
+        }
         for f in &mut e.files {
             f.selected = selected.contains(&f.index);
         }
@@ -460,6 +465,10 @@ impl TorrentEngine for FakeEngine {
     }
 
     async fn set_network(&self, cfg: NetworkConfig) -> Result<()> {
+        #[cfg(test)]
+        if self.reject_network.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(EngineError::Backend("port in use".into()));
+        }
         self.inner.lock().unwrap().network = cfg;
         Ok(())
     }
@@ -525,7 +534,7 @@ mod tests {
             Err(EngineError::InvalidInput(_))
         ));
         let id = e.add(magnet()).await.unwrap();
-        e.set_files(&id, vec![], false).await.unwrap();
+        e.set_files(&id, vec![], None).await.unwrap();
         assert!(!e.details(&id).await.unwrap().files[0].selected);
         let l = Limits { down_bps: Some(1), up_bps: None };
         e.set_limits(l).await.unwrap();

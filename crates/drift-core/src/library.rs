@@ -27,6 +27,11 @@ pub struct TorrentMeta {
     pub goal_reached: bool,
     /// Seconds spent seeding while the app was running.
     pub seed_secs: u64,
+    /// Fractional seconds survive short scheduling rounds, never count closed time.
+    #[serde(skip)]
+    pub(crate) seed_fraction: std::time::Duration,
+    #[serde(skip)]
+    pub(crate) last_seed_tick: Option<std::time::Instant>,
     /// Unix seconds.
     pub added_at: u64,
     /// Unix seconds when it was seen to complete.

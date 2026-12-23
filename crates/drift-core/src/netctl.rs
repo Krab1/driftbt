@@ -32,9 +32,12 @@ pub struct ListState {
     pub insecure: bool,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct StateFile {
+    alternate: bool,
+    list_slots: BTreeMap<String, bool>,
+    sources: BTreeMap<String, u64>,
     lists: BTreeMap<String, ListState>,
     active_hash: Option<u64>,
     /// Ranges in the merged list, so showing the number doesn't take reading the whole list. Missing in an older file.
@@ -78,106 +81,153 @@ impl IpFilterService {
         Self { dir, state: Mutex::new(state) }
     }
 
-    fn list_path(&self, id: &str) -> PathBuf {
-        self.dir.join("lists").join(format!("{id}.txt"))
+    fn list_path(&self, id: &str, alternate: bool) -> PathBuf {
+        self.dir.join(if alternate { "lists-next" } else { "lists" }).join(format!("{id}.txt"))
     }
 
-    fn active_path(&self) -> PathBuf {
-        self.dir.join("active.txt")
+    fn active_path(&self, alternate: bool) -> PathBuf {
+        self.dir.join(if alternate { "active-next.txt" } else { "active.txt" })
     }
 
-    fn save(&self, st: &StateFile) {
-        let _ = serde_json::to_vec_pretty(st).map(|b| jsonfile::write_atomic(&self.dir.join("state.json"), &b));
+    fn published(&self, st: &StateFile) -> Option<PathBuf> {
+        let path = self.active_path(st.alternate);
+        // A legacy installation may have active.txt but no saved count.
+        (st.active_ranges != Some(0) && path.exists()).then_some(path)
     }
 
-    /// The merged list the engine should load now, if the filter is on and has anything in it.
     pub fn active_file(&self, cfg: &IpFilterSettings) -> Option<PathBuf> {
-        let p = self.active_path();
-        (cfg.enabled && p.exists()).then_some(p)
+        if !cfg.enabled {
+            return None;
+        }
+        self.published(&self.state.lock().unwrap())
     }
 
     pub fn status(&self, cfg: &IpFilterSettings) -> FilterStatus {
         let st = self.state.lock().unwrap();
-        let count = || std::fs::read_to_string(self.active_path()).map(|t| ipfilter::parse(&t).ranges.len()).unwrap_or(0);
-        let active_ranges = if self.active_file(cfg).is_none() { 0 } else { st.active_ranges.unwrap_or_else(count) };
+        let active_ranges = if cfg.enabled {
+            self.published(&st).map_or(0, |path| st.active_ranges.unwrap_or_else(|| {
+                std::fs::read_to_string(path).map(|t| ipfilter::parse(&t).ranges.len()).unwrap_or(0)
+            }))
+        } else {
+            0
+        };
         FilterStatus { enabled: cfg.enabled, active_ranges, lists: st.lists.clone() }
     }
 
-    async fn load_one(&self, list: &IpList, force: bool, now: u64) {
-        let path = self.list_path(&list.id);
-        let due = {
-            let st = self.state.lock().unwrap();
-            let fresh = st.lists.get(&list.id).is_some_and(|s| s.updated_at > 0 && now.saturating_sub(s.updated_at) < REFRESH_AFTER_SECS);
-            // Local files are cheap and may have been edited, so they are always re-read.
-            force || !is_url(&list.source) || !fresh || !path.exists()
-        };
-        if !due {
-            return;
-        }
-        let result = if is_url(&list.source) {
-            ipfilter_source::fetch(list.source.trim(), Caps::default()).await.map(|f| (f.parsed, f.insecure))
+    /// Write only to an inactive slot. Until state.json is committed, even a session
+    /// rebuilt after a failed port bind still reads the last accepted generation.
+    async fn load_one(&self, st: &mut StateFile, list: &IpList, force: bool, now: u64) -> std::io::Result<Ranges> {
+        let id = &list.id;
+        let source = list.source.trim();
+        let key = fnv(source);
+        let same = st.sources.get(id) == Some(&key);
+        let old = st.lists.get(id).cloned().unwrap_or_default();
+        let slot = st.list_slots.get(id).copied().unwrap_or(false);
+        let path = self.list_path(id, slot);
+        let cached = if same && old.updated_at > 0 {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => Some(text),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            }
         } else {
-            ipfilter_source::from_file(Path::new(list.source.trim()), Caps::default()).map(|p| (p, false))
+            None
         };
-        let mut st = self.state.lock().unwrap();
-        let entry = st.lists.entry(list.id.clone()).or_default();
+        if !force && is_url(source) && now.saturating_sub(old.updated_at) < REFRESH_AFTER_SECS {
+            if let Some(text) = &cached {
+                return Ok(ipfilter_source::validate(text).map_err(std::io::Error::other)?.ranges);
+            }
+        }
+        let result = if is_url(source) {
+            ipfilter_source::fetch(source, Caps::default()).await.map(|f| (f.parsed, f.insecure))
+        } else {
+            ipfilter_source::from_file(Path::new(source), Caps::default()).map(|p| (p, false))
+        };
         match result {
             Ok((parsed, insecure)) => {
-                let wrote = jsonfile::write_atomic(&path, parsed.ranges.to_list_text().as_bytes());
-                *entry = match wrote {
-                    Ok(()) => ListState { ranges: parsed.ranges.len(), updated_at: now, error: None, insecure },
-                    Err(_) => ListState { error: Some("Couldn't save the list on this computer.".into()), ..entry.clone() },
-                };
+                let text = parsed.ranges.to_list_text();
+                if cached.as_ref() != Some(&text) {
+                    let next = if path.exists() { !slot } else { slot };
+                    jsonfile::write_atomic(&self.list_path(id, next), text.as_bytes())?;
+                    st.list_slots.insert(id.clone(), next);
+                }
+                st.sources.insert(id.clone(), key);
+                st.lists.insert(id.clone(), ListState { ranges: parsed.ranges.len(), updated_at: now, error: None, insecure });
+                Ok(parsed.ranges)
             }
-            // The last good copy (if any) stays in use; only the status changes.
-            Err(e) => entry.error = Some(e.to_string()),
+            Err(e) => {
+                if let Some(text) = cached {
+                    let ranges = ipfilter_source::validate(&text).map_err(std::io::Error::other)?.ranges;
+                    st.lists.insert(id.clone(), ListState { error: Some(e.to_string()), ..old });
+                    return Ok(ranges);
+                }
+                // A missing known-good cache is not a request to drop its ranges.
+                if old.updated_at > 0 && (same || !st.sources.contains_key(id)) {
+                    return Err(std::io::Error::other(e));
+                }
+                st.lists.insert(id.clone(), ListState { error: Some(e.to_string()), ..Default::default() });
+                st.sources.insert(id.clone(), key);
+                Ok(Ranges::default())
+            }
         }
     }
 
-    /// Updates enabled lists that are due (or all of them with `force`), merges the good copies and
-    /// returns the engine file plus whether its content changed since the engine last loaded it.
-    pub async fn refresh(&self, cfg: &IpFilterSettings, force: bool, now: u64) -> std::io::Result<Refreshed> {
-        for list in cfg.lists.iter().filter(|l| l.enabled && safe_id(&l.id)) {
-            self.load_one(list, force, now).await;
-        }
+    async fn prepare(&self, cfg: &IpFilterSettings, force: bool, now: u64) -> std::io::Result<Candidate> {
+        let mut st = self.state.lock().unwrap().clone();
         let mut all = Ranges::default();
-        for list in cfg.lists.iter().filter(|l| l.enabled && safe_id(&l.id)) {
-            if let Ok(text) = std::fs::read_to_string(self.list_path(&list.id)) {
-                all = all.union(&ipfilter::parse(&text).ranges);
-            }
+        for list in cfg.lists.iter().filter(|l| cfg.enabled && l.enabled && safe_id(&l.id)) {
+            let ranges = self.load_one(&mut st, list, force, now).await?;
+            all = all.union(&ranges);
         }
-        let mut st = self.state.lock().unwrap();
-        let (active_file, hash) = if cfg.enabled && !all.is_empty() {
-            let text = all.to_list_text();
-            let hash = fnv(&text);
-            // Older versions could persist a new hash after a failed rename. Verify the actual file too.
-            if !std::fs::read(self.active_path()).is_ok_and(|b| b == text.as_bytes()) {
-                jsonfile::write_atomic(&self.active_path(), text.as_bytes())?;
-            }
-            (Some(self.active_path()), Some(hash))
+        let active_file = if all.is_empty() {
+            st.active_hash = None;
+            None
         } else {
-            if let Err(e) = std::fs::remove_file(self.active_path()) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    return Err(e);
-                }
+            let text = all.to_list_text();
+            let path = self.active_path(st.alternate);
+            if !std::fs::read(&path).is_ok_and(|b| b == text.as_bytes()) {
+                // Always switch slots, including on first use. Otherwise a rejected
+                // first candidate would look like a legacy active.txt on restart.
+                st.alternate = !st.alternate;
+                jsonfile::write_atomic(&self.active_path(st.alternate), text.as_bytes())?;
             }
-            (None, None)
+            st.active_hash = Some(fnv(&text));
+            Some(self.active_path(st.alternate))
         };
-        // A failed publication rolls the settings back, so keep their sources until it succeeds.
-        let keep: Vec<&str> = cfg.lists.iter().map(|l| l.id.as_str()).collect();
-        let gone: Vec<String> = st.lists.keys().filter(|k| !keep.contains(&k.as_str())).cloned().collect();
-        for id in gone {
-            st.lists.remove(&id);
-            if safe_id(&id) {
-                let _ = std::fs::remove_file(self.list_path(&id));
+        st.active_ranges = Some(all.len());
+        let gone: Vec<_> = st.lists.keys().filter(|id| !cfg.lists.iter().any(|l| &l.id == *id)).cloned().collect();
+        for id in &gone {
+            st.lists.remove(id);
+            st.sources.remove(id);
+            st.list_slots.remove(id);
+        }
+        Ok(Candidate { state: st, active_file, gone })
+    }
+
+    fn commit(&self, candidate: Candidate) -> std::io::Result<Refreshed> {
+        let Candidate { state, active_file, gone } = candidate;
+        let mut st = self.state.lock().unwrap();
+        let changed = state.active_hash != st.active_hash;
+        jsonfile::write_atomic(&self.dir.join("state.json"), &serde_json::to_vec_pretty(&state).map_err(std::io::Error::other)?)?;
+        *st = state;
+        for id in gone.iter().filter(|id| safe_id(id)) {
+            for slot in [false, true] {
+                let _ = std::fs::remove_file(self.list_path(id, slot));
             }
         }
-        let changed = st.active_hash != hash;
-        st.active_hash = hash;
-        st.active_ranges = hash.map(|_| all.len());
-        self.save(&st);
         Ok(Refreshed { active_file, changed })
     }
+
+    #[cfg(test)]
+    async fn refresh(&self, cfg: &IpFilterSettings, force: bool, now: u64) -> std::io::Result<Refreshed> {
+        self.commit(self.prepare(cfg, force, now).await?)
+    }
+}
+
+pub(crate) struct Candidate {
+    state: StateFile,
+    active_file: Option<PathBuf>,
+    gone: Vec<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -209,28 +259,47 @@ pub fn network_config(s: &Settings, active_filter: Option<PathBuf>) -> NetworkCo
 pub struct NetControl {
     engine: Arc<dyn TorrentEngine>,
     filter: IpFilterService,
+    pub(crate) updates: tokio::sync::Mutex<()>,
 }
 
 impl NetControl {
     pub fn new(engine: Arc<dyn TorrentEngine>, filter_dir: impl Into<PathBuf>) -> Self {
-        Self { engine, filter: IpFilterService::new(filter_dir) }
+        Self { engine, filter: IpFilterService::new(filter_dir), updates: Default::default() }
     }
 
     pub fn filter_status(&self, s: &Settings) -> FilterStatus {
         self.filter.status(&s.ip_filter)
     }
 
-    /// Makes the engine match the settings. The engine restarts its session only if something it needs changed.
-    pub async fn apply(&self, s: &Settings, refresh: Refresh, now: u64) -> EngineResult<FilterStatus> {
-        let active = if s.ip_filter.enabled && refresh != Refresh::No {
-            self.filter.refresh(&s.ip_filter, refresh == Refresh::Force, now).await
-                .map_err(|e| crate::engine::EngineError::Backend(format!("couldn't publish the IP filter: {e}")))?.active_file
-        } else {
-            self.filter.active_file(&s.ip_filter)
-        };
+    pub(crate) async fn prepare(&self, s: &Settings, refresh: Refresh, now: u64) -> EngineResult<Option<Candidate>> {
+        if !s.ip_filter.enabled || refresh == Refresh::No {
+            return Ok(None);
+        }
+        self.filter.prepare(&s.ip_filter, refresh == Refresh::Force, now).await
+            .map(Some).map_err(filter_error)
+    }
+
+    pub(crate) async fn activate(&self, s: &Settings, candidate: Option<Candidate>) -> EngineResult<FilterStatus> {
+        let previous = self.filter.active_file(&s.ip_filter);
+        let active = candidate.as_ref().map_or_else(|| previous.clone(), |c| c.active_file.clone());
         self.engine.set_network(network_config(s, active)).await?;
+        if let Some(c) = candidate {
+            if let Err(e) = self.filter.commit(c) {
+                self.engine.set_network(network_config(s, previous)).await?;
+                return Err(filter_error(e));
+            }
+        }
         Ok(self.filter.status(&s.ip_filter))
     }
+
+    pub(crate) async fn apply(&self, s: &Settings, refresh: Refresh, now: u64) -> EngineResult<FilterStatus> {
+        let candidate = self.prepare(s, refresh, now).await?;
+        self.activate(s, candidate).await
+    }
+}
+
+fn filter_error(e: std::io::Error) -> crate::engine::EngineError {
+    crate::engine::EngineError::Backend(format!("couldn't publish the IP filter: {e}"))
 }
 
 #[cfg(test)]
@@ -267,6 +336,7 @@ mod tests {
         assert!(merged.contains("1.2.3.9".parse().unwrap()) && merged.contains("5.5.5.5".parse().unwrap()));
         assert_eq!(svc.status(&c).active_ranges, 2);
         // The state file of an older Drift has no count.
+        std::fs::copy(&file, d.join("f/active.txt")).unwrap();
         std::fs::remove_file(d.join("f/state.json")).unwrap();
         assert_eq!(IpFilterService::new(d.join("f")).status(&c).active_ranges, 2);
 
@@ -319,6 +389,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reusing_an_id_for_a_different_source_never_uses_the_old_ranges() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let d = dir("new-source");
+        let src = d.join("a.txt");
+        std::fs::write(&src, "9.9.9.0/24\n").unwrap();
+        let engine = Arc::new(FakeEngine::new());
+        let net = NetControl::new(engine.clone(), d.join("f"));
+        let mut s = Settings { ip_filter: cfg(vec![list("a", &src)]), ..Default::default() };
+        net.apply(&s, Refresh::Force, 1).await.unwrap();
+        s.ip_filter.enabled = false;
+        s.ip_filter.lists.clear();
+        net.apply(&s, Refresh::IfDue, 2).await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let source = format!("http://{}/list", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n1.2.3.0/24\n").await.unwrap();
+        });
+        s.ip_filter = cfg(vec![IpList { id: "a".into(), name: "a".into(), source, enabled: true }]);
+        net.apply(&s, Refresh::IfDue, 3).await.unwrap();
+        let text = std::fs::read_to_string(engine.network().blocklist_file.unwrap()).unwrap();
+        assert!(text.contains("1.2.3.0") && !text.contains("9.9.9.0"));
+        server.await.unwrap();
+        s.ip_filter.lists[0].source = d.join("missing.txt").display().to_string();
+        let status = net.apply(&s, Refresh::IfDue, 4).await.unwrap();
+        assert_eq!(status.active_ranges, 0);
+        assert!(status.lists["a"].error.is_some());
+        assert!(engine.network().blocklist_file.is_none());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[tokio::test]
     async fn removed_lists_lose_their_cache() {
         let d = dir("gc");
         let src = d.join("a.txt");
@@ -344,6 +451,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn locked_cache_never_publishes_a_partial_or_empty_filter() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let d = dir("locked-cache");
+        let src = d.join("a.txt");
+        let other = d.join("b.txt");
+        std::fs::write(&src, "9.9.9.0/24\n").unwrap();
+        std::fs::write(&other, "1.2.3.0/24\n").unwrap();
+        let engine = Arc::new(FakeEngine::new());
+        let net = NetControl::new(engine.clone(), d.join("f"));
+        let mut s = Settings { ip_filter: cfg(vec![list("a", &src)]), ..Default::default() };
+        for count in 1..=2 {
+            if count == 2 {
+                s.ip_filter.lists.push(list("b", &other));
+            }
+            net.apply(&s, Refresh::Force, 1).await.unwrap();
+            let file = engine.network().blocklist_file.unwrap();
+            let original = std::fs::read(&file).unwrap();
+            let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(d.join("f/lists/a.txt")).unwrap();
+            assert!(net.apply(&s, Refresh::Force, 2).await.is_err());
+            assert_eq!(net.filter_status(&s).active_ranges, count);
+            assert_eq!(std::fs::read(&file).unwrap(), original);
+            drop(lock);
+            assert_eq!(net.apply(&s, Refresh::Force, 3).await.unwrap().active_ranges, count);
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[tokio::test]
+    async fn rejected_network_change_preserves_previous_ranges_status_and_cache() {
+        let d = dir("network-rollback");
+        let src = d.join("a.txt");
+        let other = d.join("b.txt");
+        std::fs::write(&src, "9.9.9.0/24\n").unwrap();
+        std::fs::write(&other, "1.2.3.0/24\n").unwrap();
+        let engine = Arc::new(FakeEngine::new());
+        let net = NetControl::new(engine.clone(), d.join("f"));
+        let s = Settings { ip_filter: cfg(vec![list("a", &src)]), ..Default::default() };
+        engine.reject_network.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(net.apply(&s, Refresh::Force, 1).await.is_err());
+        assert_eq!(IpFilterService::new(d.join("f")).active_file(&s.ip_filter), None);
+        engine.reject_network.store(false, std::sync::atomic::Ordering::Relaxed);
+        let before = net.apply(&s, Refresh::Force, 1).await.unwrap();
+        let file = engine.network().blocklist_file.unwrap();
+        let original = std::fs::read(&file).unwrap();
+        let proposed = Settings { ip_filter: cfg(vec![list("b", &other)]), listen_port: Some(8888), ..Default::default() };
+        engine.reject_network.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(net.apply(&proposed, Refresh::IfDue, 2).await.is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        assert_eq!(net.filter_status(&s), before);
+        assert!(d.join("f/lists/a.txt").exists());
+        let restart = IpFilterService::new(d.join("f"));
+        assert_eq!(restart.status(&s.ip_filter), before);
+        assert_eq!(restart.active_file(&s.ip_filter), Some(file));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[tokio::test]
     async fn a_failed_merge_is_retried_even_with_the_same_ranges() {
         let d = dir("retry-merge");
@@ -355,7 +520,7 @@ mod tests {
         net.apply(&s, Refresh::Force, 1).await.unwrap();
         let file = engine.network().blocklist_file.unwrap();
         // Refuse the atomic write without depending on the platform's file sharing rules.
-        let tmp = file.with_extension("json.tmp");
+        let tmp = d.join("f/active.json.tmp");
         std::fs::create_dir(&tmp).unwrap();
         std::fs::write(&src, "9.9.9.0/24\n1.2.3.0/24\n").unwrap();
         assert!(net.apply(&s, Refresh::Force, 2).await.is_err());
@@ -363,7 +528,7 @@ mod tests {
         assert!(!std::fs::read_to_string(&file).unwrap().contains("1.2.3.0"));
         std::fs::remove_dir(tmp).unwrap();
         assert_eq!(net.apply(&s, Refresh::Force, 3).await.unwrap().active_ranges, 2);
-        assert!(std::fs::read_to_string(file).unwrap().contains("1.2.3.0"));
+        assert!(std::fs::read_to_string(engine.network().blocklist_file.unwrap()).unwrap().contains("1.2.3.0"));
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -380,7 +545,7 @@ mod tests {
         let n = engine.network();
         assert_eq!((n.listen_port, n.upnp, n.dht), (Some(6881), true, false));
         assert_eq!(n.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
-        assert_eq!(n.blocklist_file, Some(d.join("f").join("active.txt")));
+        assert_eq!(n.blocklist_file, Some(d.join("f").join("active-next.txt")));
         assert_eq!(st.active_ranges, 1);
 
         s.ip_filter.enabled = false;

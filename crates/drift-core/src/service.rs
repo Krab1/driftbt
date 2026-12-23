@@ -20,6 +20,11 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
+fn network_changed(before: &Settings, new: &Settings) -> bool {
+    before.listen_port != new.listen_port || before.upnp != new.upnp || before.dht != new.dht
+        || before.proxy != new.proxy || before.ip_filter != new.ip_filter
+}
+
 pub struct Service {
     pub manager: Arc<Manager>,
     pub engine: Arc<dyn TorrentEngine>,
@@ -104,32 +109,52 @@ impl Service {
     /// Changes only the settings named in `patch` (top-level fields, each replaced as a whole; null is a value), so a client
     /// can't put back old values of the others. Everything else is as for `apply_settings`.
     pub async fn patch_settings(&self, patch: serde_json::Map<String, serde_json::Value>) -> Result<Settings, ApiError> {
-        let _one = self.changing.lock().await;
-        let mut all = serde_json::to_value(&*self.settings.lock().unwrap()).unwrap_or_default();
-        for (field, value) in patch {
-            match all.get_mut(&field) {
-                Some(old) if field != "schema" => *old = value,
-                _ => return Err(ApiError::new("invalid_input", "Drift has no setting of that name.").with_detail(field)),
+        let network = patch.keys().any(|key| matches!(key.as_str(), "listen_port" | "upnp" | "dht" | "proxy" | "ip_filter"));
+        self.apply(network, |settings| {
+            let mut all = serde_json::to_value(settings).unwrap_or_default();
+            for (field, value) in &patch {
+                match all.get_mut(field) {
+                    Some(old) if field != "schema" => *old = value.clone(),
+                    _ => return Err(ApiError::new("invalid_input", "Drift has no setting of that name.").with_detail(field.clone())),
+                }
             }
-        }
-        let new = serde_json::from_value(all).map_err(|e| ApiError::new("invalid_input", "That isn't a usable value for this setting.").with_detail(e.to_string()))?;
-        self.apply(new).await
+            serde_json::from_value(all).map_err(|e| ApiError::new("invalid_input", "That isn't a usable value for this setting.").with_detail(e.to_string()))
+        }).await
     }
 
-    /// Saves and applies a whole set of new settings. Returns the settings that were in force before, so the caller can react to
-    /// what changed (the desktop app syncs its autostart entry). A failed network change puts everything back.
+    /// A whole-settings replacement also owns the network fields.
     pub async fn apply_settings(&self, new: Settings) -> Result<Settings, ApiError> {
-        let _one = self.changing.lock().await;
-        self.apply(new).await
+        self.apply(true, |_| Ok(new.clone())).await
     }
 
-    async fn apply(&self, new: Settings) -> Result<Settings, ApiError> {
-        // Checked and held to range first: what is stored (and handed back to the caller) is the checked copy.
+    async fn apply(&self, network: bool, compose: impl Fn(&Settings) -> Result<Settings, ApiError>) -> Result<Settings, ApiError> {
+        let checked = |stored: &Settings| {
+            let new = compose(stored)?.checked().and_then(|n| n.with_password_of(stored)).map_err(|m| ApiError::new("invalid_input", &m))?;
+            if self.wants_off_limits(&new) {
+                return Err(ApiError::off_limits());
+            }
+            Ok(new)
+        };
+        // Network writers serialize with manual and periodic refreshes. Ordinary
+        // patches can commit while a source is slow, so compose again after the wait.
+        let _network = if network { Some(self.net.updates.lock().await) } else { None };
+        let candidate = if network {
+            let old = self.settings.lock().unwrap().clone();
+            let proposed = checked(&old)?;
+            if network_changed(&old, &proposed) {
+                self.net.prepare(&proposed, Refresh::IfDue, unix_now()).await.map_err(|e| {
+                    eprintln!("filter preparation failed: {e}");
+                    ApiError::new("network", "Couldn't apply the IP filter. Your previous network settings are still in use.")
+                })?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _one = self.changing.lock().await;
         let stored = self.settings.lock().unwrap().clone();
-        let new = new.checked().and_then(|n| n.with_password_of(&stored)).map_err(|m| ApiError::new("invalid_input", &m))?;
-        if self.wants_off_limits(&new) {
-            return Err(ApiError::off_limits());
-        }
+        let new = checked(&stored)?;
         let fail = |what: &str, e: &dyn std::fmt::Display| {
             eprintln!("{what}: {e}");
             ApiError::new("settings", "Couldn't save your settings. Check that the app data folder is writable.")
@@ -139,17 +164,13 @@ impl Service {
 
         self.manager.sync_limits().await?;
 
-        let network_changed = before.listen_port != new.listen_port
-            || before.upnp != new.upnp
-            || before.dht != new.dht
-            || before.proxy != new.proxy
-            || before.ip_filter != new.ip_filter;
-        if network_changed {
-            if let Err(e) = self.net.apply(&new, Refresh::IfDue, unix_now()).await {
+        if network_changed(&before, &new) {
+            if let Err(e) = self.net.activate(&new, candidate).await {
                 eprintln!("network settings failed: {e}");
                 // Put everything back so the saved settings always match what is actually running.
                 let _ = self.store.save(&before);
                 *self.settings.lock().unwrap() = before.clone();
+                let _ = self.manager.sync_limits().await;
                 let _ = self.net.apply(&before, Refresh::No, unix_now()).await;
                 let why = match e {
                     EngineError::InvalidInput(_) => "That proxy address isn't valid. Use the form socks5://host:port.",
@@ -292,7 +313,7 @@ impl Service {
 
     /// A list refresh also applies the proxy and port. Read them under the same lock as settings saves.
     pub(crate) async fn refresh_ip_lists(&self, refresh: Refresh) -> Result<crate::netctl::FilterStatus, ApiError> {
-        let _one = self.changing.lock().await;
+        let _network = self.net.updates.lock().await;
         let s = self.settings.lock().unwrap().clone();
         if !s.ip_filter.enabled {
             return Ok(self.net.filter_status(&s));
@@ -387,7 +408,12 @@ mod tests {
             while !request.ends_with(b"\r\n\r\n") {
                 request.push(socket.read_u8().await.unwrap());
             }
+            // The source is still waiting. A theme or speed change must not queue behind it.
+            let patch = serde_json::json!({"limits_enabled": true, "down_limit_kib": 128});
+            tokio::time::timeout(std::time::Duration::from_secs(2), svc.patch_settings(patch.as_object().unwrap().clone()))
+                .await.expect("non-network settings were blocked by a download").unwrap();
             let mut new = svc.settings.lock().unwrap().clone();
+            assert_eq!(new.down_limit_kib, 128);
             new.proxy = Some(proxy.into());
             new.ip_filter.enabled = false;
             let save = svc.apply_settings(new);
@@ -454,9 +480,9 @@ mod tests {
         let engine = FakeEngine::new();
         let id = engine.add(AddRequest::new(AddSource::Magnet("3".repeat(40)))).await.unwrap();
         engine.set_content(&id, "Mix", &["1.mp3", "2.mp3", "3.mp3", "Mix.m3u8"], &dir);
-        engine.set_files(&id, vec![0], false).await.unwrap();
+        engine.set_files(&id, vec![0], None).await.unwrap();
         assert!(write_playlist(&engine, &id).await.unwrap().is_none());
-        engine.set_files(&id, vec![0, 2], false).await.unwrap();
+        engine.set_files(&id, vec![0, 2], None).await.unwrap();
         let path = write_playlist(&engine, &id).await.unwrap().unwrap();
         assert_eq!(path, dir.join("Mix (Drift).m3u8"));
         assert_eq!(std::fs::read_to_string(path).unwrap(), "#EXTM3U\n1.mp3\n3.mp3\n");

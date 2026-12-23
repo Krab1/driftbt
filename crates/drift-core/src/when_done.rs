@@ -63,6 +63,14 @@ impl Watcher {
         self.seen_work = true;
     }
 
+    /// Called only for a new completion event, never for the same seed on subsequent polls.
+    pub fn completed(&mut self) {
+        if self.action != WhenDone::Nothing {
+            self.seen_work = true;
+            self.quiet_rounds = 0;
+        }
+    }
+
     /// Fed every snapshot. `busy`: other work that must finish first (see `Manager::holds_off_finish`). Returns the
     /// action once the downloads are done (for `QUIET_ROUNDS` rounds in a row), and is then reset to Nothing, so it
     /// fires once. Choosing an action while nothing downloads waits for the next download to start and finish.
@@ -162,6 +170,29 @@ mod tests {
         assert_eq!(settle(&mut w, &[t(TorrentState::Paused, 10)], true), None);
         assert_eq!(w.action(), WhenDone::Shutdown, "still chosen");
         assert_eq!(settle(&mut w, &[t(TorrentState::Seeding, 100)], false), Some(WhenDone::Shutdown));
+    }
+
+    #[test]
+    fn a_transfer_between_polls_counts_once_but_a_restored_seed_does_not() {
+        let mut w = Watcher::default();
+        w.set(WhenDone::Quit);
+        w.observe(&[], false);
+        let mut done = [t(TorrentState::Seeding, 100)];
+        assert_eq!(settle(&mut w, &done, false), None);
+        done[0].stats.received_data = true;
+        let events = crate::events::completions(std::iter::empty(), done.iter().map(|v| &v.stats));
+        assert_eq!(events.len(), 1);
+        w.completed();
+        for _ in 1..QUIET_ROUNDS {
+            assert_eq!(w.observe(&done, false), None);
+        }
+        assert_eq!(w.observe(&done, false), Some(WhenDone::Quit));
+        assert_eq!(settle(&mut w, &done, false), None);
+        w.set(WhenDone::Shutdown);
+        assert_eq!(settle(&mut w, &done, false), None, "old peer data cannot arm a new action");
+        w.completed();
+        w.set(WhenDone::Nothing);
+        assert_eq!(settle(&mut w, &done, false), None);
     }
 
     #[test]

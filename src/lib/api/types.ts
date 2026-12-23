@@ -63,6 +63,12 @@ export interface Category {
 
 export type QueueMove = "top" | "up" | "down" | "bottom";
 
+/** Selection when the dialog opened, and the exact indices approved for deletion. */
+export interface FileConfirmation {
+  expected: number[];
+  confirmed: number[];
+}
+
 export interface FileDetails {
   index: number;
   path: string;
@@ -419,8 +425,7 @@ export interface Api {
   /** Windows refused to shut down; Drift stays open. */
   onWhenDoneFailed(cb: (detail: string) => void): Promise<() => void>;
   moveInQueue(id: string, to: QueueMove): Promise<void>;
-  /** `deleteUnchecked` also deletes what was downloaded of the files that are no longer chosen. */
-  setFiles(id: string, selected: number[], deleteUnchecked?: boolean): Promise<void>;
+  setFiles(id: string, selected: number[], confirmation?: FileConfirmation): Promise<void>;
   /** Choose which torrent's details are pushed (or null), and which of its long lists come with them (the other
    *  arrives empty). Returns its current details at once. */
   watchDetails(id: string | null, part?: DetailPart): Promise<TorrentDetails | null>;

@@ -10,6 +10,13 @@ pub fn is_media(path: &str) -> bool {
     path.rsplit_once('.').is_some_and(|(_, ext)| MEDIA.iter().any(|m| ext.eq_ignore_ascii_case(m)))
 }
 
+/// A manual file choice takes precedence over the largest selected media file.
+pub fn playable(files: &[crate::model::FileDetails], choice: Option<usize>) -> Option<&crate::model::FileDetails> {
+    files.iter()
+        .filter(|f| choice.map_or(f.selected, |i| f.index == i) && is_media(&f.path))
+        .max_by_key(|f| f.size)
+}
+
 /// Compares text with digit runs as numbers, ignoring case: `E2` sorts before `E10`.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let (mut x, mut y) = (a.chars().peekable(), b.chars().peekable());
@@ -75,6 +82,20 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn play_defaults_to_selected_media_but_honors_an_explicit_file() {
+        let file = |index, path: &str, size, selected| crate::model::FileDetails {
+            index, path: path.into(), size, selected, progress_bytes: 0,
+        };
+        let mut files = [file(2, "large.mp4", 500, false), file(3, "short.mp4", 20, true), file(4, "book.pdf", 600, true)];
+        assert_eq!(playable(&files, None).unwrap().index, 3);
+        files[1].selected = false;
+        assert!(playable(&files, None).is_none());
+        assert_eq!(playable(&files, Some(2)).unwrap().index, 2);
+        assert!(playable(&files, Some(4)).is_none());
+        assert!(playable(&files, Some(42)).is_none());
     }
 
     #[test]

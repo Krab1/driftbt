@@ -304,7 +304,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     let s = state.settings.lock().unwrap();
                     (s.notify_on_complete, s.media_player && s.playlist_on_complete)
                 };
-                for t in completions(prev.iter().map(|v| &v.stats), list.iter().map(|v| &v.stats)) {
+                let finished = completions(prev.iter().map(|v| &v.stats), list.iter().map(|v| &v.stats));
+                when_done::observe(&handle, &list, state.manager.holds_off_finish(), !finished.is_empty());
+                for t in finished {
                     let _ = handle.emit("completed", Completed { id: t.id.clone(), name: t.name.clone() });
                     if playlists {
                         let (manager, engine, id) = (state.manager.clone(), state.engine.clone(), t.id.clone());
@@ -324,7 +326,6 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 if window_active(&handle, &state.visible) {
                     let _ = handle.emit("snapshot", &list);
                 }
-                when_done::observe(&handle, &list, state.manager.holds_off_finish());
                 prev = list;
             },
         ));

@@ -1,4 +1,5 @@
 {
+  "The file selection changed. Review the files and try again.": "Выбор файлов изменился. Проверьте файлы и повторите попытку.",
   "Torrent removed. Some files were kept. Check the details before deleting them manually.": "Торрент удалён. Некоторые файлы остались на диске. Проверьте подробности, прежде чем удалять их вручную.",
   "Custom download limit": "Свой лимит загрузки",
   "Custom upload limit": "Свой лимит отдачи",

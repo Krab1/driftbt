@@ -1,6 +1,8 @@
 //! The engine contract. Owned by `core`; implemented by `rqbit` (real) and `fake` (tests).
 //! No third-party engine types may appear here.
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncSeek};
 
@@ -21,6 +23,8 @@ pub struct OpenFile {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
+    #[error("file selection changed")]
+    SelectionChanged,
     #[error("torrent not found")]
     NotFound,
     #[error("invalid input: {0}")]
@@ -36,6 +40,31 @@ pub enum EngineError {
     FilesLeft(String),
     #[error("engine error: {0}")]
     Backend(String),
+}
+
+/// The selection seen at confirmation time and the exact indices approved for removal.
+#[derive(Debug, serde::Deserialize)]
+pub struct FileDeletion {
+    pub expected: Vec<usize>,
+    pub confirmed: Vec<usize>,
+}
+
+impl FileDeletion {
+    pub fn from_request(delete: bool, confirmation: Option<Self>) -> Result<Option<Self>> {
+        if delete != confirmation.is_some() {
+            return Err(EngineError::SelectionChanged);
+        }
+        Ok(confirmation)
+    }
+
+    fn validate(&self, current: impl Iterator<Item = usize>, next: &HashSet<usize>) -> Result<HashSet<usize>> {
+        let actual: HashSet<_> = current.collect();
+        let confirmed: HashSet<_> = self.confirmed.iter().copied().collect();
+        if actual != self.expected.iter().copied().collect() || confirmed.is_empty() || !confirmed.is_subset(&actual) || !confirmed.is_disjoint(next) {
+            return Err(EngineError::SelectionChanged);
+        }
+        Ok(confirmed)
+    }
 }
 
 /// Part of the `Backend` text when a torrent would be saved in one of Drift's own folders or a startup folder.
@@ -84,7 +113,7 @@ pub trait TorrentEngine: Send + Sync {
     /// longer to be back; a crash part way is put right at the next start.
     async fn relocate(&self, id: &TorrentId, dest: &std::path::Path) -> Result<()>;
     /// Optionally delete previously selected files that are now unchecked, then repair shared pieces.
-    async fn set_files(&self, id: &TorrentId, selected: Vec<usize>, delete_unchecked: bool) -> Result<()>;
+    async fn set_files(&self, id: &TorrentId, selected: Vec<usize>, confirmation: Option<FileDeletion>) -> Result<()>;
     async fn set_limits(&self, limits: Limits) -> Result<()>;
     /// Limits for this torrent alone, on top of the overall ones: the slower of the two always wins. Setting the
     /// same values again does nothing; a change is in force at once, without a restart. The engine forgets them if it

@@ -1,7 +1,8 @@
 <script lang="ts">
   import { toggle } from "../actions";
   import { N_, t as tr, td, tn } from "../i18n.svelte";
-  import { api } from "../api";
+  import { api, type FileConfirmation } from "../api";
+  import { fileDrop } from "../filetree";
   import { formatBytes, formatEta, formatSpeed, percent } from "../../format";
   import { torrents } from "../stores/torrents.svelte";
   import { ui, errorText, type DetailTab } from "../stores/ui.svelte";
@@ -55,13 +56,7 @@
   $effect(() => {
     if (override && override.size === fromBackend.size && [...override].every((i) => fromBackend.has(i))) override = null;
   });
-  $effect(() => {
-    void torrents.selectedId;
-    override = null;
-  });
-
-  /** Files being unticked that already have data on disk: the user decides whether that data goes. */
-  let dropping = $state<{ next: Set<number>; files: { path: string; progress_bytes: number }[] } | null>(null);
+  let dropping = $state.raw<ReturnType<typeof fileDrop>>(null);
   /** The tick the user just clicked was not applied (Cancel): redraw the list so the boxes show what is really chosen. */
   let treeKey = $state(0);
   function cancelDrop() {
@@ -69,38 +64,53 @@
     treeKey++;
   }
 
-  let pending: ReturnType<typeof setTimeout> | undefined;
+  // Coalesce ordinary clicks, but keep all explicit decisions in order, including Keep followed by Delete.
+  let pending: { timer: ReturnType<typeof setTimeout>; send: () => void } | undefined;
+  let writes = Promise.resolve();
+  function flush() {
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    pending.send();
+    pending = undefined;
+  }
+  $effect(() => {
+    void torrents.selectedId;
+    flush();
+    override = null;
+    dropping = null;
+  });
+
   function changeFiles(next: Set<number>) {
-    const dropped = (d?.files ?? []).filter((f) => selected.has(f.index) && !next.has(f.index) && f.progress_bytes > 0);
-    if (dropped.length) {
-      dropping = { next, files: dropped };
-      return;
-    }
-    apply(next, false);
+    if (!d) return;
+    const id = d.stats.id;
+    dropping = fileDrop(id, d.files, selected, next);
+    if (dropping) return flush();
+    override = next;
+    clearTimeout(pending?.timer);
+    pending = { timer: setTimeout(flush, 200), send: () => save(id, next) };
   }
 
-  function apply(next: Set<number>, deleteUnchecked: boolean) {
-    override = next;
-    const id = sel?.id;
-    if (!id) return;
-    clearTimeout(pending);
-    const send = () =>
-      api
-        .setFiles(id, [...next], deleteUnchecked)
-        .then(() => deleteUnchecked && ui.toast(tr("Deleted. The torrent is being checked again to repair the pieces next to the deleted files.")))
-        .catch((e) => {
+  function save(id: string, next: Set<number>, confirmation?: FileConfirmation) {
+    writes = writes.then(async () => {
+      try {
+        await api.setFiles(id, [...next], confirmation);
+        if (confirmation) ui.toast(tr("Deleted. The torrent is being checked again to repair the pieces next to the deleted files."));
+      } catch (e) {
+        if (sel?.id === id && override === next) {
           override = null;
-          ui.fail(e);
-        });
-    // A delete is a decision, not a tick of the mouse: it is sent at once so a later change can't swallow it.
-    if (deleteUnchecked) void send();
-    else pending = setTimeout(send, 200);
+          cancelDrop();
+        }
+        ui.fail(e);
+      }
+    });
   }
 
   function decide(deleteUnchecked: boolean) {
     const choice = dropping;
     dropping = null;
-    if (choice) apply(choice.next, deleteUnchecked);
+    if (!choice || choice.id !== sel?.id) return;
+    override = choice.next;
+    save(choice.id, choice.next, deleteUnchecked ? choice.confirmation : undefined);
   }
 
   async function retry() {

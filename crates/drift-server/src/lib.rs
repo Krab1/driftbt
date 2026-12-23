@@ -62,7 +62,7 @@ impl From<ApiError> for HttpError {
         let status = match e.code {
             "not_found" => StatusCode::NOT_FOUND,
             "invalid_input" | "no_playlist" | "no_media" | "search" | "no_sources" | "plugin" | "registry_off" => StatusCode::BAD_REQUEST,
-            "blocked" | "files_left" => StatusCode::CONFLICT,
+            "blocked" | "files_left" | "selection_changed" => StatusCode::CONFLICT,
             "timeout" => StatusCode::GATEWAY_TIMEOUT,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -309,10 +309,12 @@ struct FilesBody {
     selected: Vec<usize>,
     #[serde(default)]
     delete_unchecked: bool,
+    confirmation: Option<drift_core::engine::FileDeletion>,
 }
 
 async fn set_files(State(s): State<S>, Path(id): Path<String>, Json(b): Json<FilesBody>) -> Res<()> {
-    Ok(Json(s.svc.manager.set_files(&TorrentId(id), b.selected, b.delete_unchecked).await?))
+    let confirmation = drift_core::engine::FileDeletion::from_request(b.delete_unchecked, b.confirmation)?;
+    Ok(Json(s.svc.manager.set_files(&TorrentId(id), b.selected, confirmation).await?))
 }
 
 #[derive(Deserialize)]
@@ -608,6 +610,13 @@ mod tests {
         let (st, d) = call(&app, "GET", &format!("/api/torrents/{id}/details"), Some(TOKEN), None).await;
         assert_eq!(st, StatusCode::OK, "{d}");
         assert!(!d["files"].as_array().unwrap().is_empty(), "a plain details call still lists the files");
+        // A legacy client with just a boolean or a stale selection must never delete files.
+        for confirmation in [serde_json::Value::Null, serde_json::json!({"expected": [], "confirmed": [0]})] {
+            let body = serde_json::json!({"selected": [], "delete_unchecked": true, "confirmation": confirmation});
+            let (st, err) = call(&app, "PUT", &format!("/api/torrents/{id}/files"), Some(TOKEN), Some(body)).await;
+            assert_eq!(st, StatusCode::CONFLICT);
+            assert_eq!(err["code"], "selection_changed");
+        }
         let (_, d) = call(&app, "GET", &format!("/api/torrents/{id}/details?part=summary"), Some(TOKEN), None).await;
         assert!(d["files"].as_array().unwrap().is_empty() && d["save_path"].is_string(), "{d}");
 

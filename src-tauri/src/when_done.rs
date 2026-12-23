@@ -58,7 +58,7 @@ impl Inner {
 
 /// Fed every snapshot by the ticker. Starts the countdown when the last download finishes, and calls it off if
 /// something starts downloading (or other work comes up) before it ends. `busy`: `Manager::holds_off_finish`.
-pub fn observe(app: &AppHandle, list: &[TorrentView], busy: bool) {
+pub fn observe(app: &AppHandle, list: &[TorrentView], busy: bool, completed: bool) {
     let state = app.state::<WhenDoneState>();
     let (status, generation, action) = {
         let mut g = state.inner.lock().unwrap();
@@ -72,6 +72,9 @@ pub fn observe(app: &AppHandle, list: &[TorrentView], busy: bool) {
                 let _ = app.emit("when_done", &status);
             }
             return;
+        }
+        if completed {
+            g.watcher.completed();
         }
         let Some(action) = g.watcher.observe(list, busy) else { return };
         g.generation += 1;

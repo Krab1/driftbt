@@ -56,6 +56,7 @@ impl From<crate::engine::EngineError> for ApiError {
         use crate::engine::EngineError as E;
         match e {
             E::NotFound => Self::new("not_found", "That torrent no longer exists."),
+            E::SelectionChanged => Self::new("selection_changed", "The file selection changed. Review the files and try again."),
             E::FilesLeft(paths) => Self::new("files_left", "Torrent removed. Some files were kept. Check the details before deleting them manually.").with_detail(paths),
             E::InvalidInput(why) => Self::new("invalid_input", "That isn't a valid magnet link or torrent file.").with_detail(why),
             E::Blocked => Self::new("blocked", "The VPN guard is holding torrents because your VPN isn't connected."),

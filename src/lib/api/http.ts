@@ -210,7 +210,7 @@ export const httpApi: Api = {
   recheck: (id) => call("POST", `/torrents/${enc(id)}/recheck`),
   moveTorrent: (id, dest) => call("POST", `/torrents/${enc(id)}/move`, { dest }),
   remove: (id, deleteFiles) => call("DELETE", `/torrents/${enc(id)}?delete_files=${deleteFiles}`),
-  setFiles: (id, selected, deleteUnchecked) => call("PUT", `/torrents/${enc(id)}/files`, { selected, delete_unchecked: deleteUnchecked ?? false }),
+  setFiles: (id, selected, confirmation) => call("PUT", `/torrents/${enc(id)}/files`, { selected, delete_unchecked: !!confirmation, confirmation }),
   watchDetails: async (id, part = "summary") => {
     watched = id;
     watchedPart = part;

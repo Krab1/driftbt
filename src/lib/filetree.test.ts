@@ -1,5 +1,6 @@
-import { expect, test } from "vitest";
-import { buildTree, checkState, isMedia, toggleNode } from "./filetree";
+import { expect, test, vi } from "vitest";
+import { buildTree, checkState, fileDrop, isMedia, toggleNode } from "./filetree";
+import { createMockApi } from "./api/mock";
 
 const files = [
   { index: 0, path: "docs/manual.pdf", size: 10, progress_bytes: 5 },
@@ -43,4 +44,40 @@ test("isMedia is extension-based and case-insensitive", () => {
   expect(isMedia("readme.txt")).toBe(false);
   expect(isMedia("noext")).toBe(false);
   expect(isMedia("archive.mkv.part")).toBe(false);
+});
+
+test("a delete confirmation covers only the downloaded files in this dialog", () => {
+  const selected = new Set([0, 1, 2]);
+  const entries = files.map((f) => ({ ...f, progress_bytes: f.progress_bytes ?? 0 }));
+  const choice = fileDrop("album", entries, selected, new Set([1]))!;
+  selected.add(3);
+  entries[2].progress_bytes = 4;
+  expect(choice.id).toBe("album");
+  expect(choice.files.map((f) => f.index)).toEqual([0]);
+  expect(choice.confirmation).toEqual({ expected: [0, 1, 2], confirmed: [0] });
+});
+
+test("another client's selection invalidates deletion and preserves the newly selected file", async ({ onTestFinished }) => {
+  vi.stubGlobal("window", {});
+  vi.stubGlobal("location", { search: "" });
+  vi.useFakeTimers();
+  onTestFinished(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+  const api = createMockApi(1);
+  const [{ id }] = await api.list();
+  await api.setFiles(id, [0, 1]);
+  await api.setFiles(id, [0, 1, 2]);
+  await expect(api.setFiles(id, [1], { expected: [0, 1], confirmed: [0] })).rejects.toMatchObject({ code: "selection_changed" });
+  const current = await api.watchDetails(id, "files");
+  expect(current?.files.filter((f) => f.selected).map((f) => f.index)).toEqual([0, 1, 2]);
+});
+
+test("a previous Keep is excluded from a later Delete", () => {
+  const entries = files.map((f) => ({ ...f, progress_bytes: 1 }));
+  const keep = fileDrop("album", entries, new Set([0, 1, 2]), new Set([1, 2]))!;
+  const remove = fileDrop("album", entries, keep.next, new Set([2]))!;
+  expect(remove.confirmation).toEqual({ expected: [1, 2], confirmed: [1] });
+  expect(fileDrop("album", entries, remove.next, new Set([0, 2]))).toBeNull();
 });

@@ -66,7 +66,6 @@ struct State {
     applied_limits: Option<Limits>,
     /// Torrents the last tick left waiting for a slot.
     queued: HashSet<TorrentId>,
-    last_tick: Option<Instant>,
     last_save: Instant,
     dirty: bool,
     /// Downloads seen running. A new seed can also prove a transfer between polls via received_data.
@@ -263,7 +262,7 @@ impl Manager {
             }
         }
         let guard = Guard::carried_over(engine.held(), lib.iter().filter(|(_, m)| m.guard_paused).map(|(id, _)| id.clone()).collect());
-        let state = State { lib, applied_limits: None, queued: HashSet::new(), last_tick: None, last_save: Instant::now(), dirty: false, was_incomplete: HashSet::new(), pending_moves: Vec::new(), move_notes: Default::default(), finished: Vec::new(), adding: HashMap::new(), audited: HashSet::new(), limit_failed: HashSet::new(), shares: Default::default() };
+        let state = State { lib, applied_limits: None, queued: HashSet::new(), last_save: Instant::now(), dirty: false, was_incomplete: HashSet::new(), pending_moves: Vec::new(), move_notes: Default::default(), finished: Vec::new(), adding: HashMap::new(), audited: HashSet::new(), limit_failed: HashSet::new(), shares: Default::default() };
         Self { engine, store, settings, clock, guard: Mutex::new(guard), state: Mutex::new(state), mover: Default::default() }
     }
 
@@ -685,7 +684,9 @@ impl Manager {
             let mut st = self.state.lock().unwrap();
             for id in paused {
                 st.queued.remove(id);
-                meta_mut(&mut st.lib, id).user_paused = true;
+                let meta = meta_mut(&mut st.lib, id);
+                meta.user_paused = true;
+                meta.last_seed_tick = None;
             }
             self.save(&mut st);
         }
@@ -915,12 +916,13 @@ impl Manager {
     }
 
     /// Only the engine can check file ownership while the torrent and its folder are stable.
-    pub async fn set_files(&self, id: &TorrentId, selected: Vec<usize>, delete_unchecked: bool) -> Result<()> {
+    pub async fn set_files(&self, id: &TorrentId, selected: Vec<usize>, confirmation: Option<crate::engine::FileDeletion>) -> Result<()> {
+        let delete_unchecked = confirmation.is_some();
         if delete_unchecked && self.guard_tripped() {
             return Err(EngineError::Blocked);
         }
+        self.engine.set_files(id, selected, confirmation).await?;
         self.forget_seen(id);
-        self.engine.set_files(id, selected, delete_unchecked).await?;
         if delete_unchecked {
             self.tick().await?;
         }
@@ -1124,6 +1126,10 @@ impl Manager {
     /// One scheduling round: track seeding time, stop torrents whose goal is reached, fill free download
     /// slots, and return the list to show. Called by the ticker, and after any action that changes the plan.
     pub async fn tick(&self) -> Result<Vec<TorrentView>> {
+        self.tick_with_clock(Instant::now).await
+    }
+
+    async fn tick_with_clock(&self, clock: impl FnOnce() -> Instant) -> Result<Vec<TorrentView>> {
         // A failed limit update must not stop the scheduler; it is retried next tick.
         let _ = self.sync_limits().await;
         let list = self.engine.list().await?;
@@ -1136,9 +1142,7 @@ impl Manager {
         let held = self.guard_tripped();
         let (plan, goal_stopped) = {
             let mut st = self.state.lock().unwrap();
-            let now = Instant::now();
-            let dt = st.last_tick.map_or(0, |t| now.duration_since(t).as_secs().min(10));
-            st.last_tick = Some(now);
+            let now = clock();
 
             let mut structural = false;
             let mut goal_stopped = HashSet::new();
@@ -1204,13 +1208,22 @@ impl Manager {
                     st.dirty = true;
                 }
                 let m = st.lib.get_mut(&t.id).expect("inserted above");
-                if t.state == TorrentState::Seeding {
-                    m.seed_secs += dt;
-                    st.dirty = true;
+                if t.state != TorrentState::Seeding {
+                    m.last_seed_tick = None;
+                } else {
+                    if let Some(last) = m.last_seed_tick.replace(now) {
+                        let elapsed = now.saturating_duration_since(last).min(std::time::Duration::from_secs(10));
+                        m.seed_fraction += elapsed;
+                        let whole = m.seed_fraction.as_secs();
+                        m.seed_secs += whole;
+                        m.seed_fraction -= std::time::Duration::from_secs(whole);
+                        st.dirty |= whole != 0;
+                    }
                     let m = st.lib.get_mut(&t.id).expect("present");
                     let goal = rules::effective(m.goal, default_goal);
                     if !m.goal_reached && !goal.is_empty() && rules::reached(goal, t.uploaded_bytes, t.total_bytes, m.seed_secs, min_seed) {
                         m.goal_reached = true;
+                        m.last_seed_tick = None;
                         goal_stopped.insert(t.id.clone());
                         structural = true;
                     }
@@ -1903,6 +1916,31 @@ mod tests {
         let v = m.tick().await.unwrap();
         assert_eq!(v[0].stats.state, Paused, "a new goal re-arms it");
         assert_eq!(v[0].goal, Some(Goal { ratio: Some(1.0), minutes: None }), "and the goal dialog can show it");
+    }
+
+    #[tokio::test]
+    async fn quarter_second_ticks_reach_the_time_goal_without_counting_pauses() {
+        let (engine, m, settings) = setup(0);
+        settings.lock().unwrap().default_goal = Goal { minutes: Some(1), ratio: None };
+        let id = m.add(mag(1), None, vec![]).await.unwrap();
+        engine.advance(&id, 10_000);
+        let mut now = Instant::now();
+        m.tick_with_clock(|| now).await.unwrap();
+        for i in 1..=240 {
+            if i == 4 {
+                m.pause(&id).await.unwrap();
+                now += std::time::Duration::from_secs(9);
+                m.tick_with_clock(|| now).await.unwrap();
+                engine.resume(&id).await.unwrap();
+                m.tick_with_clock(|| now).await.unwrap();
+            }
+            now += std::time::Duration::from_millis(250);
+            let row = m.tick_with_clock(|| now).await.unwrap().remove(0);
+            assert_eq!(row.stats.state, if i < 240 { TorrentState::Seeding } else { TorrentState::Paused });
+        }
+        assert_eq!(m.state.lock().unwrap().lib[&id].seed_secs, 60);
+        m.resume(&id).await.unwrap();
+        assert_eq!(m.tick().await.unwrap()[0].stats.state, TorrentState::Seeding);
     }
 
     #[tokio::test]

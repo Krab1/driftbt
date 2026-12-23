@@ -106,8 +106,9 @@ pub async fn move_in_queue(state: State<'_, AppState>, id: TorrentId, to: Move) 
 }
 
 #[tauri::command]
-pub async fn set_files(state: State<'_, AppState>, id: TorrentId, selected: Vec<usize>, delete_unchecked: Option<bool>) -> ApiResult<()> {
-    Ok(state.svc.manager.set_files(&id, selected, delete_unchecked.unwrap_or(false)).await?)
+pub async fn set_files(state: State<'_, AppState>, id: TorrentId, selected: Vec<usize>, delete_unchecked: Option<bool>, confirmation: Option<drift_core::engine::FileDeletion>) -> ApiResult<()> {
+    let confirmation = drift_core::engine::FileDeletion::from_request(delete_unchecked.unwrap_or(false), confirmation)?;
+    Ok(state.svc.manager.set_files(&id, selected, confirmation).await?)
 }
 
 /// Tells the backend which torrent's details the UI shows (or `None`) and which of its lists (`part`: files, peers
@@ -149,14 +150,7 @@ pub async fn create_playlist(state: State<'_, AppState>, id: TorrentId) -> ApiRe
 pub async fn play_torrent(state: State<'_, AppState>, id: TorrentId, file: Option<usize>) -> ApiResult<()> {
     let no_media = || ApiError { code: "no_media", message: "This torrent has no video or audio files to play.".into(), detail: None };
     let d = state.engine.details(&id).await?;
-    let chosen = match file {
-        Some(i) => d.files.iter().find(|f| f.index == i),
-        None => d.files.iter().filter(|f| playlist::is_media(&f.path)).max_by_key(|f| f.size),
-    }
-    .ok_or_else(no_media)?;
-    if !playlist::is_media(&chosen.path) {
-        return Err(no_media());
-    }
+    let chosen = playlist::playable(&d.files, file).ok_or_else(no_media)?;
     state.manager.prioritize(&id).await?;
 
     let engine = state.engine.clone();

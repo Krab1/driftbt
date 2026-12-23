@@ -199,6 +199,20 @@ Bugs found by the real-app run and fixed: ticker task spawned before the app sta
 | [x] FIX-81 | Skipped media stays out of playlists and its paths remain reserved. |
 | [x] FIX-82 | Frontend checks use Drift's Svelte config without loading the vendored web UI. Git keeps Cargo.lock in Cargo's LF format. |
 
+## 0.1.63 review follow-up
+
+| Task | Regression covered |
+|---|---|
+| [x] FIX-83 | Locking a cached IP list leaves the last accepted filter active. |
+| [x] FIX-84 | An engine rejection preserves the previous IP ranges, status and caches across a restart. |
+| [x] FIX-85 | A stale selection or a deletion request without confirmed indices cannot delete files. |
+| [x] FIX-86 | Moves refuse shared paths and preserve skipped documents, including during rollback. |
+| [x] FIX-87 | Reusing a list ID for another source fetches it immediately. |
+| [x] FIX-88 | A slow list download allows ordinary settings patches through while network changes stay serialized. |
+| [x] FIX-89 | Subsecond queue rounds count toward seeding goals and paused time stays excluded. |
+| [x] FIX-90 | A verified download between polls advances the armed finish watcher once. |
+| [x] FIX-91 | Play defaults to selected media and honors an explicit file choice. |
+
 ## Working agreements for agents
 - Pick the first `[ ]` task whose dependencies are done; mark `[~]` before you start.
 - If an acceptance criterion cannot be met, stop and write why in the task row; do not weaken it silently.
