@@ -26,6 +26,16 @@ test("torrents without an ETA sort last when ascending", () => {
   expect(visibleTorrents(all, "all", "", "eta", 1).map((x) => x.id)[0]).toBe("b");
 });
 
+test("Finished sorts unfinished torrents above the latest completion and reverses for oldest first", () => {
+  const rows = [
+    { ...t("older", "A", "seeding"), finished_at: 100 },
+    t("pending", "B", "downloading"),
+    { ...t("newer", "C", "seeding"), finished_at: 200 },
+  ];
+  expect(visibleTorrents(rows, "all", "", "finished", -1).map((x) => x.id)).toEqual(["pending", "newer", "older"]);
+  expect(visibleTorrents(rows, "all", "", "finished", 1).map((x) => x.id)).toEqual(["older", "newer", "pending"]);
+});
+
 test("tag filter keeps only torrents carrying that tag, and combines with state", () => {
   const tagged = [{ ...all[0], tags: ["iso", "linux"] }, { ...all[1], tags: ["linux"] }, all[2]];
   expect(visibleTorrents(tagged, "all", "", "name", 1, null, "linux").map((x) => x.id)).toEqual(["b", "a"]);

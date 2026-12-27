@@ -37,7 +37,8 @@ const sortValue: Record<SortKey, (t: Torrent) => string | number> = {
   // No ETA sorts last in ascending order.
   eta: (t) => t.eta_secs ?? Number.MAX_SAFE_INTEGER,
   added: (t) => t.added_at ?? 0,
-  finished: (t) => t.finished_at ?? 0,
+  // Unfinished torrents come before the latest completion when sorting newest first.
+  finished: (t) => t.finished_at ?? Number.MAX_SAFE_INTEGER,
   uploaded: (t) => t.uploaded_bytes,
   ratio: (t) => (t.total_bytes ? t.uploaded_bytes / t.total_bytes : 0),
   peers: (t) => t.peers_live,

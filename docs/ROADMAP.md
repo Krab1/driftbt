@@ -213,6 +213,12 @@ Bugs found by the real-app run and fixed: ticker task spawned before the app sta
 | [x] FIX-90 | A verified download between polls advances the armed finish watcher once. |
 | [x] FIX-91 | Play defaults to selected media and honors an explicit file choice. |
 
+## Torrent list
+
+| Task | Regression covered |
+|---|---|
+| [x] FIX-92 | The Finished column places unfinished torrents above completed ones in descending order and below them in ascending order. |
+
 ## Working agreements for agents
 - Pick the first `[ ]` task whose dependencies are done; mark `[~]` before you start.
 - If an acceptance criterion cannot be met, stop and write why in the task row; do not weaken it silently.
