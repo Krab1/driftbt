@@ -219,6 +219,12 @@ Bugs found by the real-app run and fixed: ticker task spawned before the app sta
 |---|---|
 | [x] FIX-92 | The Finished column places unfinished torrents above completed ones in descending order and below them in ascending order. |
 
+## Start-up
+
+| Task | Regression covered |
+|---|---|
+| [x] FIX-93 | A DHT port from the last run that is taken, or reserved by Windows (error 10013), no longer stops Drift from starting. |
+
 ## Working agreements for agents
 - Pick the first `[ ]` task whose dependencies are done; mark `[~]` before you start.
 - If an acceptance criterion cannot be met, stop and write why in the task row; do not weaken it silently.

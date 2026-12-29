@@ -1422,6 +1422,10 @@ fn session_options(cfg: &RqbitConfig, held: tokio::sync::watch::Receiver<bool>, 
     if !cfg.dht || proxied {
         opts.dht = None;
     }
+    if let Some(dht) = &mut opts.dht {
+        // Any free port. By default librqbit insists on the one of the last run, and doesn't start if that is gone.
+        dht.port = Some(0);
+    }
     opts.disable_udp_trackers = proxied;
     opts.disable_local_service_discovery = proxied;
     if !proxied {
@@ -5396,6 +5400,46 @@ mod tests {
         let mut buf = [0u8; 2048];
         let (n, _) = tokio::time::timeout(Duration::from_secs(5), us.recv_from(&mut buf)).await.expect("the DHT still answers").unwrap();
         assert!(String::from_utf8_lossy(&buf[..n]).contains("2:aa"), "a reply to our ping");
+    }
+
+    /// The DHT port of the last run can be gone: another program has it, or Windows reserved it at boot (error 10013).
+    /// Drift used to insist on it and didn't start. The rest of the saved DHT state is still used.
+    #[tokio::test]
+    async fn a_saved_dht_port_that_is_gone_does_not_stop_the_start() {
+        let root = scratch("dht-port");
+        // Nobody answers here: the DHT under test talks to no one outside this machine.
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let start = |file: &Path| {
+            let cfg = RqbitConfig { dht: true, ..engine_cfg(&root, None) };
+            let mut opts = session_options(&cfg, tokio::sync::watch::Sender::new(false).subscribe(), Default::default());
+            opts.disable_local_service_discovery = true;
+            let dht = opts.dht.as_mut().unwrap();
+            dht.bootstrap_addrs = Some(vec![silent.local_addr().unwrap().to_string()]);
+            let saved = dht.persistence.as_mut().expect("the DHT state is saved");
+            (saved.config_filename, saved.dump_interval) = (Some(file.to_path_buf()), Some(Duration::from_millis(50)));
+            Session::new_with_opts(root.clone(), opts)
+        };
+
+        // The first one keeps running, so the port in its saved state is taken.
+        let (file, copy) = (root.join("first.json"), root.join("second.json"));
+        let first = start(&file).await.unwrap();
+        let running = first.get_dht().unwrap();
+        for _ in 0..100 {
+            if std::fs::copy(&file, &copy).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let port = running.listen_addr().port();
+        assert!(std::fs::read_to_string(&copy).unwrap().contains(&format!(":{port}\"")), "the port is saved");
+
+        let second = start(&copy).await.expect("starts on another port");
+        let dht = second.get_dht().unwrap();
+        assert_ne!(dht.listen_addr().port(), port);
+        assert_eq!(dht.stats().id, running.stats().id, "the saved state is still used");
+        first.stop().await;
+        second.stop().await;
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// "Pause all" right after a start, while the restored torrents are still being checked (most of them waiting their
